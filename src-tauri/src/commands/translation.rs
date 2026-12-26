@@ -145,10 +145,10 @@ pub async fn translate_paragraphs_streaming(
         } else if request.paragraphs != canonical {
             return Err("번역 원문이 저장된 챕터 원문과 일치하지 않습니다.".to_string());
         }
-        // A prefetch may be translating this chapter right now. Its result lands in
-        // the cache, so wait for it instead of paying for the same paragraphs twice.
-        // A retry of failed paragraphs skips the cache and only waits for its turn.
-        // After a Stop the translator returns at once anyway.
+        // A prefetch or a remote reader may be translating this chapter right now.
+        // Its result lands in the cache, so wait for it instead of paying for the
+        // same paragraphs twice. A retry of failed paragraphs skips the cache and
+        // only waits for its turn. After a Stop the translator returns at once anyway.
         chapter_claim = claim_chapter(
             &request.site,
             &request.novel_id,
@@ -197,7 +197,9 @@ pub async fn prefetch_chapter_translation(url: String) -> Result<bool, String> {
     if !is_prefetch_enabled().await? {
         return Ok(false);
     }
-    translate_chapter_in_background(&url, requested).await?;
+    translate_chapter_in_background(&url, requested)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(true)
 }
 

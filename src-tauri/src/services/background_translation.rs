@@ -1,20 +1,25 @@
 //! Whole-chapter translation that emits no frontend events.
 //!
-//! Used by the next-chapter prefetch. It feeds the translator the same input the
-//! interactive flow sends, so the interactive flow later reads the result from the
-//! translation cache instead of calling the provider again.
+//! Used by the next-chapter prefetch and by the remote reader. It feeds the translator the
+//! same input the interactive flow sends, so the interactive flow later reads the result
+//! from the translation cache instead of calling the provider again.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::future::{poll_fn, Future};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
 use regex::Regex;
+use serde::Serialize;
+use tokio::sync::Semaphore;
 
-use crate::commands::parser::fetch_and_persist_chapter;
+use crate::commands::parser::{fetch_and_persist_chapter, PersistedParsedChapter};
 use crate::commands::series::stop_request_count;
 use crate::db::get_pool;
+use crate::parsers::canonical_source_url;
 use crate::services::chapter_persistence::{
     chapter_translation_texts, extract_chapter_paragraphs, persist_translations,
     TranslationCompletion, TranslationPersistenceContext,
@@ -28,6 +33,116 @@ const IN_FLIGHT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// a stalled connection would hold its chapter claim until the app is restarted.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long background work waits for a chapter that an interactive translation holds.
+/// An interactive request has no timeout of its own, so this wait needs one.
+const CHAPTER_CLAIM_TIMEOUT: Duration = Duration::from_secs(600);
+/// Background jobs that fetch or translate at the same time.
+const MAX_RUNNING_JOBS: usize = 2;
+/// Background jobs that run or wait. A request beyond this is refused, so a device on the
+/// tailnet cannot queue an unbounded amount of provider spending.
+const MAX_PENDING_JOBS: usize = 8;
+
+static RUNNING_JOBS: Semaphore = Semaphore::const_new(MAX_RUNNING_JOBS);
+static PENDING_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+/// Why a background translation did not produce a chapter.
+///
+/// The detail strings come from the parsers, the provider clients, and the database.
+/// They can hold request URLs and provider responses, so they stay on this machine:
+/// `Display` redacts credentials for the local log, and a network caller must send
+/// `public_message` instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundTranslationError {
+    UnsupportedUrl,
+    Busy,
+    Source(String),
+    Translation(String),
+    Storage(String),
+    TimedOut,
+    Cancelled,
+}
+
+impl BackgroundTranslationError {
+    /// Fixed text with no internal detail. Safe to send to another device.
+    pub fn public_message(&self) -> &'static str {
+        match self {
+            Self::UnsupportedUrl => "지원하지 않는 URL 형식입니다.",
+            Self::Busy => "진행 중인 번역이 많습니다. 잠시 후 다시 시도해 주세요.",
+            Self::Source(_) => "원문을 가져오지 못했습니다.",
+            Self::Translation(_) => "번역에 실패했습니다. 앱의 번역 설정을 확인해 주세요.",
+            Self::Storage(_) => "번역 결과를 저장하지 못했습니다.",
+            Self::TimedOut => "번역이 제한 시간 안에 끝나지 않았습니다.",
+            Self::Cancelled => "번역이 취소되었습니다.",
+        }
+    }
+
+    fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Source(detail) | Self::Translation(detail) | Self::Storage(detail) => {
+                Some(detail)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for BackgroundTranslationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.detail() {
+            Some(detail) => write!(
+                formatter,
+                "{} ({})",
+                self.public_message(),
+                redact_credentials(detail)
+            ),
+            None => formatter.write_str(self.public_message()),
+        }
+    }
+}
+
+/// Removes API keys and tokens from an error text. The Gemini client puts the API key in
+/// the request URL, and a transport error prints that URL.
+pub(crate) fn redact_credentials(text: &str) -> String {
+    const REDACTED: &str = "[redacted]";
+    let rules = [
+        (
+            r#"(?i)\b((?:api[_-]?key|key|access_token|refresh_token|id_token|token)=)[^&\s"'<>)]+"#,
+            "${1}[redacted]",
+        ),
+        (r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+", "${1}[redacted]"),
+        (r"\bAIza[0-9A-Za-z_-]{16,}", REDACTED),
+        (r"\bsk-[A-Za-z0-9_-]{8,}", REDACTED),
+    ];
+    let mut redacted = text.to_string();
+    for (pattern, replacement) in rules {
+        let pattern = Regex::new(pattern).expect("credential pattern is a valid regex");
+        redacted = pattern.replace_all(&redacted, replacement).into_owned();
+    }
+    redacted
+}
+
+/// Counts one background job from its request until it ends.
+struct PendingJob<'a>(&'a AtomicUsize);
+
+impl<'a> PendingJob<'a> {
+    fn enter(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut pending = counter.load(Ordering::SeqCst);
+        while pending < limit {
+            match counter.compare_exchange(pending, pending + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Some(Self(counter)),
+                Err(current) => pending = current,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for PendingJob<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 type InFlightRegistry = Mutex<HashSet<String>>;
 
@@ -158,6 +273,30 @@ pub async fn claim_chapter(
     .map(ChapterClaim)
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundParagraph {
+    pub original: String,
+    pub translated: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundChapter {
+    pub site: String,
+    pub novel_id: String,
+    pub novel_title: Option<String>,
+    pub chapter_number: u32,
+    pub url: String,
+    pub title: String,
+    pub subtitle: String,
+    pub translated_title: String,
+    pub translated_subtitle: String,
+    pub paragraphs: Vec<BackgroundParagraph>,
+    pub prev_url: Option<String>,
+    pub next_url: Option<String>,
+}
+
 /// `translatable[i]` is false for an entry the translator never sends to the provider:
 /// a blank original, or one that the substitution rules reduce to nothing.
 fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> Result<(), String> {
@@ -181,108 +320,180 @@ fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> 
     Ok(())
 }
 
-/// Fetches the chapter at `url`, translates it, and stores the result. Paragraphs that
-/// are in the translation cache are not sent to the provider. Concurrent calls for the
-/// same chapter run one after another, so the later call reads the cache.
-///
-/// A Stop ends every call that was made before it. A call that translates is dropped
-/// with its provider request. A call that waits for its chapter, or still fetches, ends
-/// before it translates; a running fetch is not interrupted. Otherwise a chapter that
-/// the reader stopped would be translated, and paid for, as soon as its claim is free.
-///
-/// `requested` is the mark of the request. A caller that waits before this call takes
-/// the mark before the wait, so that a Stop during the wait counts.
-///
-/// The error text is safe to show and to log: credentials are removed from it.
-pub async fn translate_chapter_in_background(url: &str, requested: StopMark) -> Result<(), String> {
-    translate_chapter(url, requested)
-        .await
-        .map_err(|error| redact_credentials(&error))
-}
-
-/// Removes API keys and tokens from an error text. The Gemini client puts the API key in
-/// the request URL, and a transport error prints that URL.
-pub(crate) fn redact_credentials(text: &str) -> String {
-    const REDACTED: &str = "[redacted]";
-    let rules = [
-        (
-            r#"(?i)\b((?:api[_-]?key|key|access_token|refresh_token|id_token|token)=)[^&\s"'<>)]+"#,
-            "${1}[redacted]",
-        ),
-        (r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+", "${1}[redacted]"),
-        (r"\bAIza[0-9A-Za-z_-]{16,}", REDACTED),
-        (r"\bsk-[A-Za-z0-9_-]{8,}", REDACTED),
-    ];
-    let mut redacted = text.to_string();
-    for (pattern, replacement) in rules {
-        let pattern = Regex::new(pattern).expect("credential pattern is a valid regex");
-        redacted = pattern.replace_all(&redacted, replacement).into_owned();
+fn assemble_chapter(
+    fetched: PersistedParsedChapter,
+    url: &str,
+    body: Vec<String>,
+    has_subtitle: bool,
+    translated: Vec<String>,
+) -> BackgroundChapter {
+    let mut translated = translated.into_iter();
+    let translated_title = translated.next().unwrap_or_default();
+    let translated_subtitle = if has_subtitle {
+        translated.next().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    debug_assert_eq!(translated.len(), body.len());
+    let paragraphs = body
+        .into_iter()
+        .zip(translated)
+        .map(|(original, translated)| BackgroundParagraph {
+            original,
+            translated,
+        })
+        .collect();
+    BackgroundChapter {
+        site: fetched.parsed.site,
+        novel_id: fetched.parsed.novel_id,
+        novel_title: fetched.content.novel_title,
+        chapter_number: fetched.chapter_number,
+        url: url.to_string(),
+        title: fetched.content.title.unwrap_or_default(),
+        subtitle: fetched.content.subtitle.unwrap_or_default(),
+        translated_title,
+        translated_subtitle,
+        paragraphs,
+        prev_url: fetched.content.prev_url,
+        next_url: fetched.content.next_url,
     }
-    redacted
 }
 
-async fn translate_chapter(url: &str, requested: StopMark) -> Result<(), String> {
-    let stopped = || requested.stopped();
-    let cancelled = || "번역이 취소되었습니다.".to_string();
+struct TranslatedTexts {
+    translated: Vec<String>,
+    model_used: String,
+}
 
-    let registry = in_flight();
-    let _url_claim = claim_unless_stopped(registry, &url_key(url), stopped)
-        .await
-        .ok_or_else(cancelled)?;
-    let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_and_persist_chapter(url))
-        .await
-        .map_err(|_| "원문을 제한 시간 안에 가져오지 못했습니다.".to_string())??;
-    let site = fetched.parsed.site.as_str();
-    let novel_id = fetched.parsed.novel_id.as_str();
-    let _chapter_claim = claim_unless_stopped(
-        registry,
-        &chapter_key(site, novel_id, fetched.chapter_number),
-        stopped,
-    )
-    .await
-    .ok_or_else(cancelled)?;
+/// Translates `texts` within the background limits. Returns `Cancelled` when `stopped`
+/// turns true: the wait for a free slot ends, and a running provider request is dropped.
+async fn translate_unless_stopped(
+    stopped: impl Fn() -> bool,
+    site: &str,
+    novel_id: &str,
+    texts: &[String],
+    has_subtitle: bool,
+) -> Result<TranslatedTexts, BackgroundTranslationError> {
+    use BackgroundTranslationError as Error;
 
-    let title = fetched.content.title.clone().unwrap_or_default();
-    let subtitle = fetched.content.subtitle.clone().unwrap_or_default();
-    let body = extract_chapter_paragraphs(&fetched.content.content);
-
-    // The interactive flow sends a subtitle entry only when the chapter has one.
-    let has_subtitle = !subtitle.is_empty();
-    let texts = chapter_translation_texts(&title, &subtitle, has_subtitle, body);
-    let mut translator = TranslatorService::new().await?;
+    let mut translator = TranslatorService::new().await.map_err(Error::Translation)?;
     // Nobody reads this translation while it arrives. An answer that the provider cut
     // off must fail here instead of being stored as a finished chapter.
     translator.reject_unterminated_paragraphs();
+    let _running = run_unless_stopped(&stopped, RUNNING_JOBS.acquire())
+        .await
+        .ok_or(Error::Cancelled)?
+        .map_err(|_| Error::Cancelled)?;
     let translated = run_unless_stopped(
-        stopped,
+        &stopped,
         tokio::time::timeout(
             TRANSLATION_TIMEOUT,
-            translator.translate_paragraphs(site, novel_id, &texts, has_subtitle, None),
+            translator.translate_paragraphs(site, novel_id, texts, has_subtitle, None),
         ),
     )
     .await
-    .ok_or_else(cancelled)?
-    .map_err(|_| "번역이 제한 시간 안에 끝나지 않았습니다.".to_string())??;
+    .ok_or(Error::Cancelled)?
+    .map_err(|_| Error::TimedOut)?
+    .map_err(Error::Translation)?;
     let translatable: Vec<bool> = texts
         .iter()
         .map(|text| translator.has_translatable_text(text))
         .collect();
-    ensure_complete_translation(&translatable, &translated)?;
+    ensure_complete_translation(&translatable, &translated).map_err(Error::Translation)?;
+    Ok(TranslatedTexts {
+        translated,
+        model_used: translator.model_name().to_string(),
+    })
+}
+
+/// Fetches the chapter at `url`, translates what is not translated yet, and stores the
+/// result. Concurrent calls for the same chapter run one after another, so the later
+/// call is served from what the earlier one cached.
+///
+/// A Stop ends every call that was made before it. A call that translates is dropped
+/// with its provider request. A call that waits for its chapter, for a free slot, or
+/// still fetches, ends before it translates; a running fetch is not interrupted.
+/// Otherwise a chapter that the reader stopped would be translated, and paid for, as
+/// soon as its claim is free.
+///
+/// `requested` is the mark of the request. A caller that waits before this call takes
+/// the mark before the wait, so that a Stop during the wait counts.
+pub async fn translate_chapter_in_background(
+    url: &str,
+    requested: StopMark,
+) -> Result<BackgroundChapter, BackgroundTranslationError> {
+    use BackgroundTranslationError as Error;
+
+    let stopped = || requested.stopped();
+
+    let url = canonical_source_url(url).ok_or(Error::UnsupportedUrl)?;
+    let url = url.as_str();
+    let _pending = PendingJob::enter(&PENDING_JOBS, MAX_PENDING_JOBS).ok_or(Error::Busy)?;
+
+    let registry = in_flight();
+    let _url_claim = claim_unless_stopped(registry, &url_key(url), stopped)
+        .await
+        .ok_or(Error::Cancelled)?;
+    let fetched = {
+        // The slot is given back before the wait for the chapter claim, so a job that
+        // waits behind an interactive translation does not block other jobs.
+        let _running = run_unless_stopped(stopped, RUNNING_JOBS.acquire())
+            .await
+            .ok_or(Error::Cancelled)?
+            .map_err(|_| Error::Cancelled)?;
+        tokio::time::timeout(FETCH_TIMEOUT, fetch_and_persist_chapter(url))
+            .await
+            .map_err(|_| Error::TimedOut)?
+            .map_err(Error::Source)?
+    };
+    let site = fetched.parsed.site.clone();
+    let novel_id = fetched.parsed.novel_id.clone();
+    let _chapter_claim = tokio::time::timeout(
+        CHAPTER_CLAIM_TIMEOUT,
+        claim_unless_stopped(
+            registry,
+            &chapter_key(&site, &novel_id, fetched.chapter_number),
+            stopped,
+        ),
+    )
+    .await
+    .map_err(|_| Error::TimedOut)?
+    .ok_or(Error::Cancelled)?;
+
+    let title = fetched.content.title.clone().unwrap_or_default();
+    let subtitle = fetched.content.subtitle.clone().unwrap_or_default();
+    let body = extract_chapter_paragraphs(&fetched.content.content);
+    // The interactive flow sends a subtitle entry only when the chapter has one.
+    let has_subtitle = !subtitle.is_empty();
+
+    let texts = chapter_translation_texts(&title, &subtitle, has_subtitle, body.clone());
+    let TranslatedTexts {
+        translated,
+        model_used,
+    } = translate_unless_stopped(stopped, &site, &novel_id, &texts, has_subtitle).await?;
 
     let (mode, writes) = build_translation_writes(&texts, &translated, has_subtitle, None);
     persist_translations(
         TranslationPersistenceContext {
-            site,
-            novel_id,
+            site: &site,
+            novel_id: &novel_id,
             chapter_number: fetched.chapter_number,
             expected_content_hash: &fetched.content_hash,
-            model_used: translator.model_name(),
+            model_used: &model_used,
             completion: TranslationCompletion::MarkIfComplete,
         },
         mode,
         &writes,
     )
     .await
+    .map_err(Error::Storage)?;
+
+    Ok(assemble_chapter(
+        fetched,
+        url,
+        body,
+        has_subtitle,
+        translated,
+    ))
 }
 
 /// Reads the prefetch toggle. A missing row means the user never turned it on.
@@ -298,7 +509,9 @@ pub async fn is_prefetch_enabled() -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::models::novel::ChapterContent;
+    use crate::parsers::ParsedUrl;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     fn texts(values: &[&str]) -> Vec<String> {
@@ -349,6 +562,99 @@ mod tests {
         // one would make the chapter fail on every attempt.
         ensure_complete_translation(&[false, true, false], &texts(&["", "번역1", ""]))
             .expect("skipped entries need no translation");
+    }
+
+    #[test]
+    fn error_text_for_other_devices_carries_no_internal_detail() {
+        let secret = "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent?key=AIzaSyA-secret-value-1234567890";
+        for error in [
+            BackgroundTranslationError::Source(secret.to_string()),
+            BackgroundTranslationError::Translation(secret.to_string()),
+            BackgroundTranslationError::Storage(secret.to_string()),
+        ] {
+            assert!(!error.public_message().contains("secret"));
+            assert!(!error.public_message().contains("googleapis"));
+            // The local log keeps the detail but not the credential.
+            let logged = error.to_string();
+            assert!(logged.contains("googleapis"), "{logged}");
+            assert!(!logged.contains("secret-value"), "{logged}");
+        }
+    }
+
+    #[test]
+    fn pending_jobs_are_refused_beyond_the_limit_and_freed_when_they_end() {
+        let counter = AtomicUsize::new(0);
+        let first = PendingJob::enter(&counter, 2).expect("first job");
+        let _second = PendingJob::enter(&counter, 2).expect("second job");
+        assert!(PendingJob::enter(&counter, 2).is_none());
+        // A refused job must not leave the counter raised.
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        drop(first);
+        assert!(PendingJob::enter(&counter, 2).is_some());
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    fn fetched_chapter(subtitle: Option<&str>) -> PersistedParsedChapter {
+        PersistedParsedChapter {
+            parsed: ParsedUrl {
+                site: "syosetu".to_string(),
+                novel_id: "n1234ab".to_string(),
+                chapter: Some(3),
+            },
+            content: ChapterContent {
+                title: Some("原題".to_string()),
+                subtitle: subtitle.map(str::to_string),
+                content: String::new(),
+                author_note: None,
+                prev_url: Some("https://ncode.syosetu.com/n1234ab/2/".to_string()),
+                next_url: Some("https://ncode.syosetu.com/n1234ab/4/".to_string()),
+                novel_title: Some("作品".to_string()),
+                chapter_number: Some(3),
+            },
+            chapter_number: 3,
+            content_hash: "hash".to_string(),
+        }
+    }
+
+    #[test]
+    fn assembled_chapter_keeps_title_subtitle_and_body_translations_apart() {
+        let with_subtitle = assemble_chapter(
+            fetched_chapter(Some("副題")),
+            "https://ncode.syosetu.com/n1234ab/3/",
+            texts(&["一", "二"]),
+            true,
+            texts(&["제목", "부제", "하나", "둘"]),
+        );
+        assert_eq!(with_subtitle.translated_title, "제목");
+        assert_eq!(with_subtitle.translated_subtitle, "부제");
+        assert_eq!(
+            with_subtitle.paragraphs,
+            vec![
+                BackgroundParagraph {
+                    original: "一".to_string(),
+                    translated: "하나".to_string()
+                },
+                BackgroundParagraph {
+                    original: "二".to_string(),
+                    translated: "둘".to_string()
+                },
+            ]
+        );
+
+        // Without a subtitle the second translation is the first body paragraph.
+        let without_subtitle = assemble_chapter(
+            fetched_chapter(None),
+            "https://ncode.syosetu.com/n1234ab/3/",
+            texts(&["一"]),
+            false,
+            texts(&["제목", "하나"]),
+        );
+        assert_eq!(without_subtitle.translated_subtitle, "");
+        assert_eq!(without_subtitle.paragraphs[0].translated, "하나");
+        assert_eq!(
+            without_subtitle.next_url.as_deref(),
+            Some("https://ncode.syosetu.com/n1234ab/4/")
+        );
     }
 
     #[test]
