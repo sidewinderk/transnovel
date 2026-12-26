@@ -21,8 +21,8 @@ use crate::commands::series::stop_request_count;
 use crate::db::get_pool;
 use crate::parsers::canonical_source_url;
 use crate::services::chapter_persistence::{
-    chapter_translation_texts, extract_chapter_paragraphs, persist_translations,
-    TranslationCompletion, TranslationPersistenceContext,
+    chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter,
+    persist_translations, PersistedChapter, TranslationCompletion, TranslationPersistenceContext,
 };
 use crate::services::translator::{build_translation_writes, TranslatorService};
 
@@ -63,6 +63,19 @@ pub enum BackgroundTranslationError {
 }
 
 impl BackgroundTranslationError {
+    /// Stable identifier the remote reader uses to pick a localized message.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedUrl => "unsupported_url",
+            Self::Busy => "busy",
+            Self::Source(_) => "source_failed",
+            Self::Translation(_) => "translation_failed",
+            Self::Storage(_) => "storage_failed",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
     /// Fixed text with no internal detail. Safe to send to another device.
     pub fn public_message(&self) -> &'static str {
         match self {
@@ -175,6 +188,13 @@ fn try_claim<'a>(registry: &'a InFlightRegistry, key: &str) -> Option<InFlightCl
     })
 }
 
+fn is_claimed(registry: &InFlightRegistry, key: &str) -> bool {
+    registry
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(key)
+}
+
 /// Waits until no other task holds `key`, then holds it until the claim is dropped.
 /// Returns `None` as soon as `should_stop` is true. It is checked before the claim is
 /// taken, so work that was stopped is never granted a claim that has just become free.
@@ -247,6 +267,18 @@ fn chapter_key(site: &str, novel_id: &str, chapter_number: u32) -> String {
 
 fn url_key(url: &str) -> String {
     format!("url:{url}")
+}
+
+/// True while a background translation of `url` runs or waits for its turn.
+pub fn is_chapter_url_in_flight(url: &str) -> bool {
+    is_claimed(in_flight(), &url_key(url.trim()))
+}
+
+/// Completes once no background translation of `url` runs or waits for its turn.
+pub async fn wait_until_chapter_url_is_idle(url: &str) {
+    while is_chapter_url_in_flight(url) {
+        tokio::time::sleep(IN_FLIGHT_POLL_INTERVAL).await;
+    }
 }
 
 /// Held by whichever task is translating a chapter. Dropping it lets the next one start.
@@ -359,6 +391,44 @@ fn assemble_chapter(
     }
 }
 
+/// What a background translation is for. It decides how the work is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChapterUse {
+    /// The caller shows the returned chapter itself, as the remote reader does. A body
+    /// that is already stored is served as it is.
+    Show,
+    /// The interactive flow opens the chapter later. That flow reads only the cache, so
+    /// stored translations are not enough.
+    FillCache,
+}
+
+/// The stored body translations, when `stored` holds one for every paragraph of `body`
+/// and belongs to the same version of the chapter. The cache alone would miss for such
+/// a chapter in two cases: batch translation stores a chapter without a subtitle under
+/// another cache fingerprint, and a changed model or prompt changes every fingerprint.
+fn stored_body_translations(
+    stored: Option<&PersistedChapter>,
+    content_hash: &str,
+    body: &[String],
+) -> Option<Vec<String>> {
+    let stored = stored.filter(|chapter| chapter.content_hash == content_hash)?;
+    if body.is_empty() || stored.translations.len() != body.len() {
+        return None;
+    }
+    stored
+        .translations
+        .iter()
+        .zip(body)
+        .enumerate()
+        .map(|(index, (translation, original))| {
+            (translation.paragraph_index as usize == index
+                && translation.original_text == *original
+                && !translation.translated_text.trim().is_empty())
+            .then(|| translation.translated_text.clone())
+        })
+        .collect()
+}
+
 struct TranslatedTexts {
     translated: Vec<String>,
     model_used: String,
@@ -407,7 +477,7 @@ async fn translate_unless_stopped(
 
 /// Fetches the chapter at `url`, translates what is not translated yet, and stores the
 /// result. Concurrent calls for the same chapter run one after another, so the later
-/// call is served from what the earlier one cached.
+/// call is served from what the earlier one cached or stored.
 ///
 /// A Stop ends every call that was made before it. A call that translates is dropped
 /// with its provider request. A call that waits for its chapter, for a free slot, or
@@ -419,6 +489,7 @@ async fn translate_unless_stopped(
 /// the mark before the wait, so that a Stop during the wait counts.
 pub async fn translate_chapter_in_background(
     url: &str,
+    chapter_use: ChapterUse,
     requested: StopMark,
 ) -> Result<BackgroundChapter, BackgroundTranslationError> {
     use BackgroundTranslationError as Error;
@@ -464,6 +535,42 @@ pub async fn translate_chapter_in_background(
     let body = extract_chapter_paragraphs(&fetched.content.content);
     // The interactive flow sends a subtitle entry only when the chapter has one.
     let has_subtitle = !subtitle.is_empty();
+
+    let stored_body = match chapter_use {
+        ChapterUse::Show => {
+            // Read after the claim: the translation this job waited for may have
+            // completed the chapter in the meantime.
+            let stored = get_persisted_chapter(&site, &novel_id, fetched.chapter_number)
+                .await
+                .map_err(Error::Storage)?;
+            stored_body_translations(stored.as_ref(), &fetched.content_hash, &body)
+        }
+        ChapterUse::FillCache => None,
+    };
+    if let Some(stored_body) = stored_body {
+        // Only the title and subtitle are not stored with the chapter. They come from
+        // the cache, or from one small provider request. The body is complete without
+        // them, so the chapter is still served when that request fails.
+        let heading = chapter_translation_texts(&title, &subtitle, has_subtitle, Vec::new());
+        let mut translated =
+            match translate_unless_stopped(stopped, &site, &novel_id, &heading, has_subtitle).await
+            {
+                Ok(texts) => texts.translated,
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    log::warn!("Chapter heading was not translated: {error}");
+                    vec![String::new(); heading.len()]
+                }
+            };
+        translated.extend(stored_body);
+        return Ok(assemble_chapter(
+            fetched,
+            url,
+            body,
+            has_subtitle,
+            translated,
+        ));
+    }
 
     let texts = chapter_translation_texts(&title, &subtitle, has_subtitle, body.clone());
     let TranslatedTexts {
@@ -511,6 +618,7 @@ mod tests {
     use super::*;
     use crate::models::novel::ChapterContent;
     use crate::parsers::ParsedUrl;
+    use crate::services::chapter_persistence::PersistedTranslation;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -562,6 +670,95 @@ mod tests {
         // one would make the chapter fail on every attempt.
         ensure_complete_translation(&[false, true, false], &texts(&["", "번역1", ""]))
             .expect("skipped entries need no translation");
+    }
+
+    fn stored_chapter(content_hash: &str, translations: &[(u32, &str, &str)]) -> PersistedChapter {
+        PersistedChapter {
+            id: 1,
+            site: "syosetu".to_string(),
+            novel_id: "n1234ab".to_string(),
+            chapter_number: 3,
+            chapter_url: "https://ncode.syosetu.com/n1234ab/3/".to_string(),
+            title: Some("原題".to_string()),
+            subtitle: None,
+            original_content: String::new(),
+            content_hash: content_hash.to_string(),
+            status: "completed".to_string(),
+            translations: translations
+                .iter()
+                .map(|(index, original, translated)| PersistedTranslation {
+                    id: i64::from(*index),
+                    paragraph_index: *index,
+                    original_text: original.to_string(),
+                    translated_text: translated.to_string(),
+                    model_used: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_fully_stored_chapter_is_served_without_the_provider() {
+        // Batch translation stores a chapter without a subtitle under another cache
+        // fingerprint. Sending such a chapter to the provider again would charge for
+        // it a second time.
+        let body = texts(&["一", "二"]);
+        let stored = stored_chapter("hash", &[(0, "一", "하나"), (1, "二", "둘")]);
+        assert_eq!(
+            stored_body_translations(Some(&stored), "hash", &body),
+            Some(texts(&["하나", "둘"]))
+        );
+    }
+
+    #[test]
+    fn a_partly_stored_or_outdated_chapter_is_translated_normally() {
+        let body = texts(&["一", "二"]);
+        let complete = [(0, "一", "하나"), (1, "二", "둘")];
+        for (case, stored, content_hash) in [
+            ("never stored", None, "hash"),
+            (
+                "source text changed",
+                Some(stored_chapter("old", &complete)),
+                "hash",
+            ),
+            (
+                "a paragraph is missing",
+                Some(stored_chapter("hash", &[(0, "一", "하나")])),
+                "hash",
+            ),
+            (
+                "a paragraph failed",
+                Some(stored_chapter("hash", &[(0, "一", "하나"), (1, "二", " ")])),
+                "hash",
+            ),
+            (
+                "an index is skipped",
+                Some(stored_chapter(
+                    "hash",
+                    &[(0, "一", "하나"), (2, "二", "둘")],
+                )),
+                "hash",
+            ),
+            (
+                "a stored original differs",
+                Some(stored_chapter(
+                    "hash",
+                    &[(0, "一", "하나"), (1, "三", "셋")],
+                )),
+                "hash",
+            ),
+        ] {
+            assert_eq!(
+                stored_body_translations(stored.as_ref(), content_hash, &body),
+                None,
+                "{case}"
+            );
+        }
+        // A chapter without body paragraphs has nothing stored to reuse.
+        assert_eq!(
+            stored_body_translations(Some(&stored_chapter("hash", &[])), "hash", &[]),
+            None
+        );
     }
 
     #[test]

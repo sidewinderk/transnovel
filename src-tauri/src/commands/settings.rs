@@ -669,7 +669,12 @@ async fn reset_all_with_pool(pool: &Pool<Sqlite>) -> Result<(), String> {
 #[tauri::command]
 pub async fn reset_all() -> Result<(), String> {
     let pool = get_pool()?;
-    reset_all_with_pool(pool).await
+    reset_all_with_pool(pool).await?;
+    // The reset deleted the remote reader settings, so its listener has to stop now.
+    if let Err(error) = crate::services::remote_reader::reconcile().await {
+        log::warn!("Remote reader could not follow the settings reset: {error}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -65,6 +65,10 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # Database
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 
+# Remote reader HTTP server (hyper and tower are already pulled in by reqwest)
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+if-addrs = "0.16.0"
+
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 # Minor-pinned: services/updater.rs uses configure_client, whose reqwest may change in minor releases.
 tauri-plugin-updater = "~2.14"
@@ -72,6 +76,8 @@ tauri-plugin-updater = "~2.14"
 [dev-dependencies]
 # Same provider tauri-plugin-updater installs before building its client.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# Drives the remote reader router in tests without opening a socket.
+tower = { version = "0.5", features = ["util"] }
 
 [features]
 default = ["custom-protocol"]

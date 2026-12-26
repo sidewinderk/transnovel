@@ -24,6 +24,8 @@ pub fn run() {
             commands::translation::translate_paragraphs,
             commands::translation::translate_paragraphs_streaming,
             commands::translation::prefetch_chapter_translation,
+            commands::remote_reader::get_remote_reader_status,
+            commands::remote_reader::set_remote_reader_config,
             commands::character_dictionary::get_novel_character_dictionary,
             commands::character_dictionary::save_novel_character_dictionary,
             commands::character_dictionary::extract_character_dictionary_candidates,
@@ -81,6 +83,7 @@ pub fn run() {
                     log::error!("Failed to initialize database: {}", e);
                 }
             });
+            tauri::async_runtime::spawn(services::remote_reader::supervise());
 
             #[cfg(debug_assertions)]
             {

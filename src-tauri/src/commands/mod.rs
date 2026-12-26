@@ -3,6 +3,7 @@ pub mod chapter_persistence;
 pub mod character_dictionary;
 pub mod export;
 pub mod parser;
+pub mod remote_reader;
 pub mod series;
 pub mod settings;
 pub mod translation;

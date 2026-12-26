@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" id="theme-color" content="#f2f2f7">
+<meta name="apple-mobile-web-app-title" content="TransNovel">
+<title>TransNovel</title>
+<link rel="stylesheet" href="/reader.css">
+</head>
+<body>
+<header class="bar" id="bar">
+  <div class="bar-leading">
+    <a class="glass bar-button" id="bar-back" href="#/" hidden>
+      <svg class="icon" viewBox="0 0 12 20" aria-hidden="true"><path d="M10 2 2 10l8 8"/></svg>
+    </a>
+  </div>
+  <p class="bar-title" id="bar-title" aria-hidden="true"></p>
+  <div class="bar-trailing">
+    <button type="button" class="glass bar-button" id="reader-options" aria-expanded="false" aria-controls="options-panel" hidden>
+      <span class="glyph-small" aria-hidden="true"></span><span class="glyph-large" aria-hidden="true"></span>
+    </button>
+  </div>
+  <div class="glass popover" id="options-panel" role="group" hidden>
+    <div class="segmented">
+      <button type="button" class="segment glyph-small" id="font-smaller"></button>
+      <button type="button" class="segment glyph-large" id="font-larger"></button>
+    </div>
+    <div class="option">
+      <span id="toggle-original-label"></span>
+      <button type="button" class="switch" id="toggle-original" role="switch" aria-checked="false" aria-labelledby="toggle-original-label"></button>
+    </div>
+  </div>
+</header>
+<main id="view" tabindex="-1"></main>
+<script src="/reader.js"></script>
+</body>
+</html>

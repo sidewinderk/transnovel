@@ -5,7 +5,7 @@ use tauri::AppHandle;
 use crate::commands::series::{reset_translation_control_flags, should_stop_translation};
 use crate::models::translation::TranslationResult;
 use crate::services::background_translation::{
-    claim_chapter, is_prefetch_enabled, translate_chapter_in_background, StopMark,
+    claim_chapter, is_prefetch_enabled, translate_chapter_in_background, ChapterUse, StopMark,
 };
 use crate::services::chapter_persistence::{
     chapter_translation_texts, extract_chapter_paragraphs, get_persisted_chapter, PersistedChapter,
@@ -197,7 +197,7 @@ pub async fn prefetch_chapter_translation(url: String) -> Result<bool, String> {
     if !is_prefetch_enabled().await? {
         return Ok(false);
     }
-    translate_chapter_in_background(&url, requested)
+    translate_chapter_in_background(&url, ChapterUse::FillCache, requested)
         .await
         .map_err(|error| error.to_string())?;
     Ok(true)

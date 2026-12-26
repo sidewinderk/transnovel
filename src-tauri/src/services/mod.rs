@@ -10,6 +10,8 @@ pub mod novel_metadata;
 pub mod openai_compatible;
 pub mod openai_oauth;
 pub mod paragraph;
+pub mod reader_library;
+pub mod remote_reader;
 pub mod sse;
 pub mod substitution;
 pub mod translator;
