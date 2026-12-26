@@ -156,6 +156,19 @@ Example:
       novelUsage: (count: number, hits: number) => `${count} entries · ${hits} hits`,
       deleteAction: 'Delete',
     },
+    remoteReader: {
+      title: 'Remote reading',
+      description:
+        'Read translations in the browser of a phone or tablet connected through Tailscale. The reader opens only on this device\'s Tailscale address and does not expose settings or API keys. Opening an untranslated chapter remotely translates it on this device and costs API usage.',
+      enableLabel: 'Enable remote reading',
+      portLabel: 'Port',
+      applyPort: 'Apply port',
+      addressLabel: 'Address',
+      stopped: 'Turned off.',
+      notRunning: 'Enabled, but not running.',
+      invalidPort: 'The port must be a number from 1024 to 65535.',
+      applyFailed: (detail: string) => `Could not apply the remote reading settings: ${detail}`,
+    },
     debugMode: {
       title: 'Developer mode',
       ariaLabel: 'Developer mode',

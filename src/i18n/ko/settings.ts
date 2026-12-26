@@ -153,6 +153,19 @@ export const settingsMessages = {
       novelUsage: (count: number, hits: number) => `${count}개 · ${hits}회 사용`,
       deleteAction: '삭제',
     },
+    remoteReader: {
+      title: '원격 열람',
+      description:
+        'Tailscale로 연결된 휴대폰이나 태블릿의 브라우저에서 번역본을 읽습니다. 이 기기의 Tailscale 주소로만 열리며, 설정과 API 키는 노출하지 않습니다. 원격에서 미번역 화를 열면 이 기기에서 번역하므로 API 비용이 발생합니다.',
+      enableLabel: '원격 열람 켜기',
+      portLabel: '포트',
+      applyPort: '포트 적용',
+      addressLabel: '접속 주소',
+      stopped: '꺼져 있습니다.',
+      notRunning: '켜져 있지만 실행되지 않았습니다.',
+      invalidPort: '포트는 1024~65535 사이의 숫자여야 합니다.',
+      applyFailed: (detail: string) => `원격 열람 설정을 적용하지 못했습니다: ${detail}`,
+    },
     debugMode: {
       title: '개발자 모드',
       ariaLabel: '개발자 모드',

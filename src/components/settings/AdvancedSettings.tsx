@@ -5,6 +5,7 @@ import { Button } from '../common/Button';
 import { useUIStore } from '../../stores/uiStore';
 import { useDebugStore } from '../../stores/debugStore';
 import { useCacheDeletionStore } from '../../stores/cacheDeletionStore';
+import { RemoteReaderSettings } from './RemoteReaderSettings';
 import { useSettingsMessages } from './useSettingsMessages';
 
 interface NovelCacheStats {
@@ -265,6 +266,8 @@ export const AdvancedSettings: React.FC = () => {
             )}
           </div>
         </div>
+
+        <RemoteReaderSettings />
 
         <div className={`border-t pt-6 ${isDark ? 'border-slate-700' : 'border-slate-200'}`}>
           <div className="flex items-center justify-between mb-2">

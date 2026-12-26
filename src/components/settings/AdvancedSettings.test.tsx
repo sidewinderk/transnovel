@@ -167,8 +167,9 @@ describe('AdvancedSettings', () => {
     const clearCalls = () =>
       invokeMock.mock.calls.filter(([command]) => command === 'clear_cache_by_novel');
 
+    const readOnlyCommands = ['get_cache_stats_detailed', 'get_remote_reader_status'];
     const mutatingCalls = () =>
-      invokeMock.mock.calls.filter(([command]) => command !== 'get_cache_stats_detailed');
+      invokeMock.mock.calls.filter(([command]) => !readOnlyCommands.includes(command));
 
     const advanced = () => messages.settings.advanced;
     const targetLabel = 'Target Work | ncode.syosetu.com | n1111';
