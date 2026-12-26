@@ -24,7 +24,8 @@ src/
 - `openai_oauth.rs` owns OAuth token acquisition, refresh, and storage for `openai-oauth`.
 - `cache.rs`, `paragraph.rs`, and `substitution.rs` own shared translation support logic.
 - `api_logger.rs` owns writes and queries for `api_logs`.
-- `background_translation.rs` owns whole-chapter translation that emits no frontend events (next-chapter prefetch), its time limits, and the per-chapter claim that keeps one translation of a chapter running at a time.
+- `background_translation.rs` owns whole-chapter translation that emits no frontend events (next-chapter prefetch and the remote reader), its time and concurrency limits, and the per-chapter claim that keeps one translation of a chapter running at a time.
+- `remote_reader.rs` owns the read-only HTTP reader: listener lifecycle, routes, and the Host and source-URL guards. `reader_library.rs` owns its library queries. The page assets live in `services/remote_reader_assets/`.
 
 ### Provider routing
 
@@ -60,11 +61,24 @@ pub enum ApiClient {
 - Guard additive SQLite schema changes with an idempotency check such as `pragma_table_info(...)`.
 - Keep the current manual migration pattern instead of introducing a second migration system.
 
+## Remote Reader Rules
+
+- Bind the listener to the Tailscale address only. Do not add a loopback, LAN, or wildcard bind.
+- Keep the reader read-only: it may list works, open chapters, and translate a chapter. Opening a chapter stores it and marks it as viewed, as in the desktop app. Do not expose settings, credentials, or API logs through it.
+- Pass every URL that arrives over HTTP through `parsers::canonical_source_url()` and fetch only the URL it returns. The per-site URL patterns are unanchored and read the raw string, so they do not protect against other hosts or against a path that resolves to another work.
+- Write novel text into the page with `textContent` only, and keep the page free of inline script and style so the strict Content-Security-Policy stays valid.
+- Keep the page within Apple's Human Interface Guidelines: take colors and text sizes from the variables and text styles in `reader.css`, support both appearances, keep touch targets at 44 px or more, and respect the safe-area insets.
+- Answer HTTP errors with `BackgroundTranslationError::public_message()` or `ApiError::internal()`. Do not send an internal error string to another device: provider and parser errors can contain request URLs with credentials.
+- Change the listener only through `remote_reader::reconcile()`, which derives the wanted state from the saved settings. Call it after any code path that changes or deletes those settings.
+
 ## Background Translation State
 
-`background_translation::IN_FLIGHT` (`OnceLock<Mutex<HashSet>>`) is global mutable state beyond the DB pool and the pause and stop flags. It holds the per-chapter claims. It is a static because the interactive command and the background work have no common owner to hold it, and both must see the same set.
+These statics are global mutable state beyond the DB pool and the pause and stop flags. Each exists because the state must be shared by Tauri commands and by HTTP handlers, which have no common owner to hold it.
 
-`series::STOP_REQUESTS` (`AtomicU64`) counts the Stop requests next to the stop flag. Background work cannot use the flag, which is cleared when the next interactive translation starts; it ends when the count differs from the count at its request. End background provider work through `run_unless_stopped`, so that a Stop reaches it.
+- `background_translation::IN_FLIGHT` (`OnceLock<Mutex<HashSet>>`): the per-chapter claims. Interactive and background translation must see the same set.
+- `background_translation::RUNNING_JOBS` and `PENDING_JOBS` (`Semaphore`, `AtomicUsize`): the limits on background work.
+- `remote_reader::SERVER` (`OnceLock<tokio::sync::Mutex>`): the one listener and its last start error.
+- `series::STOP_REQUESTS` (`AtomicU64`): the Stop requests, counted next to the stop flag. Background work cannot use the flag, which is cleared when the next interactive translation starts; it ends when the count differs from the count at its request. End background provider work through `run_unless_stopped`, so that a Stop reaches it.
 
 Do not add another static for this area without the same kind of justification.
 

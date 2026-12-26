@@ -46,6 +46,7 @@ User → React UI → Tauri IPC (invoke/emit) → Rust Commands → Services →
 | async-trait | 0.1 | Parser trait |
 | chrono | 0.4 | Timestamps |
 | uuid | 1.0 | Log entry IDs |
+| axum | 0.8 | Remote reader HTTP server (HTTP/1.1 only) |
 
 ### Tauri Plugins
 | Plugin | Purpose |
@@ -153,6 +154,7 @@ src-tauri/src/
 │   ├── series.rs       # start_batch_translation, pause/resume/stop, get_completed_chapters
 │   ├── export.rs       # export_novel, save_chapter, save_chapter_with_dialog
 │   ├── settings.rs     # get/set_setting, API key CRUD, fetch_*_models, cache stats, reset
+│   ├── remote_reader.rs # get_remote_reader_status, set_remote_reader_config
 │   └── api_logs.rs     # get_api_logs, get_api_log_detail, get_api_logs_count, clear_api_logs
 ├── services/           # Business logic
 │   ├── mod.rs
@@ -160,7 +162,10 @@ src-tauri/src/
 │   ├── chapter_persistence.rs # Transactional chapter/translation upserts and reads
 │   ├── gemini.rs       # GeminiClient: Google Generative AI API (REST + SSE streaming)
 │   ├── openai_compatible.rs   # OpenAICompatibleClient: OpenAI-compatible API (REST + SSE streaming)
-│   ├── background_translation.rs # Event-free whole-chapter translation (next-chapter prefetch), per-chapter claims
+│   ├── background_translation.rs # Event-free whole-chapter translation (prefetch, remote reader), per-chapter claims
+│   ├── remote_reader.rs   # Read-only HTTP reader bound to the Tailscale address (axum)
+│   ├── remote_reader_assets/ # Reader page: index.html, reader.css, reader.js
+│   ├── reader_library.rs  # Library and chapter list queries for the remote reader
 │   ├── cache.rs        # SHA256 cache: get_cached_translations, cache_translations (batched tx)
 │   ├── paragraph.rs    # Semantic ID encoding (title/subtitle/p-N), HTML response parsing
 │   ├── substitution.rs # Regex-based pre/post text substitution
@@ -198,6 +203,7 @@ src-tauri/src/
 ```
 commands::translation::  translate_chapter, translate_text, translate_paragraphs, translate_paragraphs_streaming,
                          prefetch_chapter_translation
+commands::remote_reader:: get_remote_reader_status, set_remote_reader_config
 commands::character_dictionary:: get_novel_character_dictionary, save_novel_character_dictionary, extract_character_dictionary_candidates
 commands::parser::       parse_url, parse_chapter, get_chapter_content, get_chapter_list, get_series_info
 commands::chapter_persistence:: get_persisted_chapter
@@ -318,12 +324,26 @@ pattern/replacement     # One rule per line
 - **Work:** `background_translation::translate_chapter_in_background` fetches and persists the chapter, sends the translator the same input as the interactive flow (`title`, optional `subtitle`, body), and persists the result. It emits no frontend events and uses the non-streaming provider call.
 - **Reuse:** the interactive flow later reads every paragraph from the translation cache. The cache key includes `has_subtitle`, so the background input shape must stay identical to the interactive request. A changed model, prompt, note, or dictionary changes the key, so a chapter prefetched before such a change is translated again when it is opened.
 - **One translation per chapter:** the interactive command and the background work hold a per-chapter claim. A second request for the same chapter waits for the first. Batch translation does not take the claim.
-- **Stop:** a Stop ends the interactive wait and every background translation that was requested before it. The cancellation is cooperative: the Stop is checked before and after each step of the work and every 200 ms while the work waits. One that translates is dropped at the next check, together with its provider request; one that still reads the dictionary or the cache, or prepares the request, is normally dropped before the request is sent. This is not a hard time limit. One that waits for its chapter, or still fetches, ends before it translates; a running fetch is not interrupted. A chapter that the reader stopped is therefore not translated by a prefetch that waited behind it. Background work keeps the Stop count of its request in a `StopMark` and compares it with `series::stop_request_count()`, because the stop flag itself is cleared when the next interactive translation starts. `prefetch_chapter_translation` takes the mark before it reads the setting.
-- **Complete answers only:** the background call parses the provider answer with `UnterminatedParagraph::Reject`. A last paragraph that neither `</p>` nor `</main>` ends counts as untranslated, so an answer that the provider cut off is neither cached for that paragraph nor stored as a finished chapter. The paragraphs before it stay in the cache. `translate_paragraphs` does not apply the substitution rules to a missing translation, so a rule that matches the empty text cannot fill it; this also holds for batch translation, which uses the same function. The interactive flow keeps accepting such a paragraph. A model that never writes either closing tag therefore fails every prefetch, and its chapters are translated when they are opened.
-- **Limits:** the chapter fetch is limited to 60 seconds and the provider call to 10 minutes; the source client and most provider clients set no timeout of their own.
-- **Failure:** a failed prefetch is written to the debug log only. The next chapter is then translated normally when it is opened. `translate_chapter_in_background` removes credentials from its error text with `redact_credentials` before the text leaves the backend, because a Gemini transport error prints the request URL and that URL holds the API key.
+- **Stop:** a Stop ends the interactive wait and every background translation that was requested before it. The cancellation is cooperative: the Stop is checked before and after each step of the work and every 200 ms while the work waits. One that translates is dropped at the next check, together with its provider request; one that still reads the dictionary or the cache, or prepares the request, is normally dropped before the request is sent. This is not a hard time limit. One that waits for its chapter, for a free slot, or still fetches, ends before it translates; a running fetch is not interrupted. A chapter that the reader stopped is therefore not translated by background work that waited behind it. A translation that the remote reader requested ends in the same way, and the request is answered with the `cancelled` error. Background work keeps the Stop count of its request in a `StopMark` and compares it with `series::stop_request_count()`, because the stop flag itself is cleared when the next interactive translation starts. `prefetch_chapter_translation` takes the mark before it reads the setting, and a remote open that waits for a running job of the same chapter takes it before that wait.
+- **Purpose of the call:** the caller chooses with `ChapterUse`. The remote reader passes `Show`, because it shows the returned chapter itself. When the stored translations cover every body paragraph of the current chapter version, the background work then serves them and requests only the title and subtitle. The cache alone would miss there, because batch translation uses another cache fingerprint for a chapter without a subtitle, and a changed model or prompt changes every fingerprint. The desktop prefetch passes `FillCache`, because the interactive flow reads only the cache.
+- **Complete answers only:** the background call parses the provider answer with `UnterminatedParagraph::Reject`. A last paragraph that neither `</p>` nor `</main>` ends counts as untranslated, so an answer that the provider cut off is neither cached for that paragraph nor stored as a finished chapter. The paragraphs before it stay in the cache. `translate_paragraphs` does not apply the substitution rules to a missing translation, so a rule that matches the empty text cannot fill it; this also holds for batch translation, which uses the same function. The interactive flow keeps accepting such a paragraph. A model that never writes either closing tag therefore fails every background translation; its chapters are translated when they are opened in the app.
+- **Limits:** the chapter fetch is limited to 60 seconds, the wait for a chapter claim to 10 minutes, and the provider call to 10 minutes; the source client and most provider clients set no timeout of their own. At most 2 background jobs fetch or translate at once and at most 8 run or wait; a request beyond that is refused. A remote open of a chapter that is already in flight waits on its connection and adds no job.
+- **Errors:** `BackgroundTranslationError` keeps the internal detail on this machine. Its `Display` redacts credentials for the local log, and `public_message()` is fixed text for other devices.
+- **Failure:** a failed prefetch is written to the debug log only. The next chapter is then translated normally when it is opened.
 
-### 4.11 Export
+### 4.11 Remote Reader
+- **Purpose:** read translations in the browser of another device on the user's tailnet.
+- **Settings:** `remote_reader_enabled` (off by default) and `remote_reader_port` (default `8791`), saved through `set_remote_reader_config`.
+- **Lifecycle:** `remote_reader::reconcile()` reads the settings and makes the listener match them. It runs after a settings change, after `reset_all`, and every 30 seconds from `supervise()`, which is spawned at app launch. The periodic run starts the reader when Tailscale connects after the app, follows a changed tailnet address, and stops the listener when the address is gone.
+- **Bind:** the machine's Tailscale IPv4 address only. The address is found by asking the routing table which local address reaches Tailscale; it must be in 100.64.0.0/10 and belong to a tunnel interface (`utun*` or `tailscale*`; the name is not checked on Windows). The interface check matters because carrier-grade NAT uses the same range on ordinary interfaces. When no such address exists the listener does not start, and the status reports the reason.
+- **Routes:** `GET /` and its two assets, `GET /api/config`, `GET /api/library`, `GET /api/novels/{site}/{novel_id}/chapters`, `POST /api/chapter`, `POST /api/prefetch`.
+- **Scope:** read-only. `POST /api/chapter` translates a chapter that is not translated yet, with `background_translation`. Like opening a chapter in the desktop app, it stores the chapter and its translation and marks the chapter as viewed, which clears its "new" mark in the watchlist. No route exposes settings, credentials, or API logs.
+- **Page:** follows Apple's Human Interface Guidelines. It uses the system colors in light and dark appearance (pure black in dark), the system text styles at a 17 px base (Dynamic Type on iPhone and iPad), 44 px touch targets, and safe-area insets. Bar controls float on a translucent material above the content. Display options (text size, show original) open from the bar while a chapter is shown.
+- **Guards:** requests whose `Host` is not the bound address, a single-label name, or a `*.ts.net` name are refused with 403 (DNS rebinding). Chapter URLs go through `parsers::canonical_source_url()`, and only its result is fetched. It normalizes the URL (so `..` segments are resolved before the work is identified), drops the query and fragment, and requires an exact supported host, no credentials or port, an anchored work or chapter path, and agreement with the parsers on site and work ID. Redirects from a source site are not checked against the host list. The page is served with `default-src 'none'` and no inline script or style.
+- **Error answers:** `{ "code", "error" }` with fixed text. Internal error strings are logged on the desktop only, because they can hold provider request URLs. The page picks a localized message by `code`.
+- **End-to-end check:** `node scripts/e2e-remote-reader.mjs` runs the built debug app with a throwaway `HOME` and a stand-in provider, and writes `.reports/remote-reader-e2e.json`.
+
+### 4.12 Export
 | Format | Implementation | Output |
 |--------|---------------|--------|
 | TxtSingle | `export_txt_single()` | Single `.txt` file with all chapters |
@@ -370,6 +390,8 @@ api_logs (id PK, timestamp, method, path, status, duration_ms, model, provider, 
 | `auto_proper_noun_dictionary_enabled` | `"true"/"false"` | `"true"` | 각 화 번역 후 루비가 명시된 신규 고유명사 후보 자동 추출 및 검토 모달 표시 |
 | `use_streaming` | `"true"/"false"` | `"true"` | Enable SSE streaming |
 | `prefetch_next_chapter_enabled` | `"true"/"false"` | `"false"` | Translate the next chapter in the background after a chapter completes |
+| `remote_reader_enabled` | `"true"/"false"` | `"false"` | Serve the read-only web reader on the Tailscale address |
+| `remote_reader_port` | string | `8791` | Port of the remote reader (1024-65535) |
 | `model` | string | `gemini-2.0-flash` | Legacy default model |
 | `temperature` | string | `1.0` | Legacy default temperature |
 | `top_p` | string | `0.95` | Legacy default top_p |
@@ -433,6 +455,7 @@ api_logs (id PK, timestamp, method, path, status, duration_ms, model, provider, 
 - View settings (font size, weight, spacing)
 - Failed paragraph retry mechanism
 - Next-chapter prefetch (optional)
+- Remote reader for Tailscale devices (optional, read-only)
 - iOS project initialized
 
 ### Not Implemented
