@@ -628,6 +628,24 @@ impl TranslatorService {
             .await
     }
 
+    /// The cached translation of each entry under the current translation context.
+    /// Makes no provider request. An entry that is found counts as a cache hit.
+    pub(crate) async fn cached_translations(
+        &self,
+        site: &str,
+        novel_id: &str,
+        paragraphs: &[String],
+        has_subtitle: bool,
+    ) -> Vec<Option<String>> {
+        let preprocessed: Vec<String> = self.substitution.apply_to_paragraphs(paragraphs);
+        let (_, cache_context) = self
+            .build_prompt_and_context(site, novel_id, None, has_subtitle)
+            .await;
+        get_cached_translations(&cache_context, &preprocessed)
+            .await
+            .unwrap_or_else(|_| vec![None; preprocessed.len()])
+    }
+
     /// Like `translate_paragraphs`, for a part of a chapter. `first_index` is the position
     /// of `paragraphs[0]` in the whole-chapter input, so the provider sees the same
     /// paragraph IDs as in a whole-chapter request.

@@ -32,6 +32,9 @@ use crate::services::background_translation::{
     translate_chapter_in_background, wait_until_chapter_url_is_idle, BackgroundChapter,
     BackgroundProgress, BackgroundTranslationError, ChapterUse, StopMark,
 };
+use crate::services::novel_titles::{
+    cached_novel_titles, translate_missing_novel_titles, NovelTitle,
+};
 use crate::services::reader_library::{
     list_library_chapters, list_library_novels, LibraryChapter, LibraryNovel,
 };
@@ -310,11 +313,55 @@ async fn config() -> Result<Json<serde_json::Value>, ApiError> {
     Ok(Json(serde_json::json!({ "language": language })))
 }
 
-async fn library() -> Result<Json<Vec<LibraryNovel>>, ApiError> {
-    list_library_novels()
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryEntry {
+    #[serde(flatten)]
+    novel: LibraryNovel,
+    /// Absent until the title is translated; see `translate_library_titles`.
+    translated_title: Option<String>,
+}
+
+fn novel_titles(novels: &[LibraryNovel]) -> Vec<NovelTitle> {
+    novels
+        .iter()
+        .map(|novel| NovelTitle {
+            site: novel.site.clone(),
+            novel_id: novel.novel_id.clone(),
+            title: novel.title.clone(),
+        })
+        .collect()
+}
+
+async fn library() -> Result<Json<Vec<LibraryEntry>>, ApiError> {
+    let novels = list_library_novels()
         .await
-        .map(Json)
-        .map_err(|error| ApiError::internal("library", error))
+        .map_err(|error| ApiError::internal("library", error))?;
+    let translated_titles = cached_novel_titles(novel_titles(&novels)).await;
+    Ok(Json(
+        novels
+            .into_iter()
+            .zip(translated_titles)
+            .map(|(novel, translated_title)| LibraryEntry {
+                novel,
+                translated_title,
+            })
+            .collect(),
+    ))
+}
+
+/// Starts the translation of the work titles that are not translated yet, and answers
+/// with their number. The JSON body carries nothing. It is required because a form on
+/// a page of another site cannot send that content type, and this route spends
+/// provider usage.
+async fn translate_library_titles(
+    Json(_): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let novels = list_library_novels()
+        .await
+        .map_err(|error| ApiError::internal("library", error))?;
+    let missing = translate_missing_novel_titles(novel_titles(&novels)).await;
+    Ok(Json(serde_json::json!({ "missing": missing })))
 }
 
 async fn chapters(
@@ -428,6 +475,7 @@ fn router(state: ReaderState) -> Router {
         .route("/reader.js", get(script))
         .route("/api/config", get(config))
         .route("/api/library", get(library))
+        .route("/api/library/titles", post(translate_library_titles))
         .route("/api/novels/{site}/{novel_id}/chapters", get(chapters))
         .route("/api/chapter", post(open_chapter))
         .route("/api/chapter/progress", post(chapter_progress))
@@ -776,6 +824,7 @@ mod tests {
             ("GET", "/reader.js", None),
             ("GET", "/api/config", None),
             ("GET", "/api/library", None),
+            ("POST", "/api/library/titles", Some("{}")),
             ("GET", "/api/novels/syosetu/n1/chapters", None),
             (
                 "POST",

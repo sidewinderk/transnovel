@@ -7,6 +7,7 @@ pub mod codex;
 pub mod gemini;
 pub mod llm_config;
 pub mod novel_metadata;
+pub mod novel_titles;
 pub mod openai_compatible;
 pub mod openai_oauth;
 pub mod paragraph;

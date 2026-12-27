@@ -608,11 +608,16 @@ body[data-screen="reader"] main {
   overflow-wrap: anywhere;
 }
 
-.row-meta {
+.row-meta,
+.row-original {
   display: block;
   margin-top: 0.125rem;
   color: var(--label-secondary);
   font-size: 0.882rem;
+}
+
+.row-original {
+  overflow-wrap: anywhere;
 }
 
 .row-number {

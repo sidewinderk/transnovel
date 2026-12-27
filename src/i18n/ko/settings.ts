@@ -156,7 +156,7 @@ export const settingsMessages = {
     remoteReader: {
       title: '원격 열람',
       description:
-        'Tailscale로 연결된 휴대폰이나 태블릿의 브라우저에서 번역본을 읽습니다. 이 기기의 Tailscale 주소로만 열리며, 설정과 API 키는 노출하지 않습니다. 원격에서 미번역 화를 열면 이 기기에서 번역하므로 API 비용이 발생합니다.',
+        'Tailscale로 연결된 휴대폰이나 태블릿의 브라우저에서 번역본을 읽습니다. 이 기기의 Tailscale 주소로만 열리며, 설정과 API 키는 노출하지 않습니다. 원격에서 미번역 화를 열면 이 기기에서 번역하므로 API 비용이 발생합니다. 서재를 열 때 아직 번역되지 않은 작품명을 번역하는 데에도 API 비용이 발생합니다.',
       enableLabel: '원격 열람 켜기',
       portLabel: '포트',
       applyPort: '포트 적용',

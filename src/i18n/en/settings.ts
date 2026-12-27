@@ -159,7 +159,7 @@ Example:
     remoteReader: {
       title: 'Remote reading',
       description:
-        'Read translations in the browser of a phone or tablet connected through Tailscale. The reader opens only on this device\'s Tailscale address and does not expose settings or API keys. Opening an untranslated chapter remotely translates it on this device and costs API usage.',
+        'Read translations in the browser of a phone or tablet connected through Tailscale. The reader opens only on this device\'s Tailscale address and does not expose settings or API keys. Opening an untranslated chapter remotely translates it on this device and costs API usage. So does the library, which translates work titles that are not translated yet.',
       enableLabel: 'Enable remote reading',
       portLabel: 'Port',
       applyPort: 'Apply port',

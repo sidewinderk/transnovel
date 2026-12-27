@@ -453,9 +453,40 @@ const main = async () => {
       { providerCalls: provider.calls.length - callsBeforeThird, openMs: Date.now() - startedAt },
     );
 
+    const callsBeforeTitles = provider.calls.length;
     const library = await reader({ pathname: '/api/library' });
-    const novel = library.json.find((entry) => entry.site === site && entry.novelId === novelId);
+    const sameWork = (entry) => entry.site === site && entry.novelId === novelId;
+    const novel = library.json.find(sameWork);
     check('library lists the work with its translated chapters', novel?.translatedChapterCount === 3, novel);
+    // Reading the library spends nothing. Titles are translated only on a request that
+    // a page of another site cannot make: a form cannot send a JSON content type.
+    const askForTitles = (headers) =>
+      reader({ method: 'POST', pathname: '/api/library/titles', ...(headers ? { headers } : { body: {} }) });
+    const formRequest = await askForTitles({ 'Content-Type': 'application/x-www-form-urlencoded' });
+    await sleep(PROVIDER_DELAY_MS + 500);
+    check(
+      'reading the library and a title request without a JSON body start no provider request',
+      novel?.translatedTitle === null && formRequest.status === 415 && provider.calls.length === callsBeforeTitles,
+      { title: novel?.translatedTitle, formRequest: formRequest.status, providerCalls: provider.calls.length - callsBeforeTitles },
+    );
+    // A provider error costs one request for the one missing title and leaves the
+    // source title.
+    const failuresBeforeTitles = provider.state.failures;
+    provider.state.failing = true;
+    const failedTitles = await askForTitles();
+    await waitFor('the title request to reach the provider', () => provider.state.failures > failuresBeforeTitles, 20_000, 100)
+      .catch(() => null);
+    await sleep(1000);
+    provider.state.failing = false;
+    const afterFailure = (await reader({ pathname: '/api/library' })).json.find(sameWork);
+    check(
+      'a failed title translation costs one provider request and leaves the source title',
+      failedTitles.status === 200 &&
+        failedTitles.json.missing === 1 &&
+        provider.state.failures === failuresBeforeTitles + 1 &&
+        afterFailure?.translatedTitle === null,
+      { answer: failedTitles.json, providerFailures: provider.state.failures - failuresBeforeTitles },
+    );
     const chapterList = await reader({ pathname: chaptersPath });
     check(
       'chapter list marks the three chapters as translated',
@@ -549,14 +580,25 @@ const main = async () => {
     if (fs.existsSync(CHROME)) {
       const browser = await openPhoneBrowser();
       try {
+        // The page asks the Mac for the missing title and redraws the row when it is there.
+        const callsBeforePage = provider.calls.length;
         await browser.open('#/');
         await browser.until('the library to render', "document.querySelectorAll('.row').length > 0");
-        check(
-          'browser: library page lists the work without sideways scrolling',
-          (await browser.evaluate("document.querySelector('.row-title').textContent")) === novel.title &&
-            !(await browser.evaluate(OVERFLOWS)),
-          { screenshot: await browser.screenshot('library') },
+        await browser.until('the translated title', "document.querySelector('.row-original') !== null").catch(() => null);
+        const row = await browser.evaluate(
+          "({ title: document.querySelector('.row-title').textContent, original: document.querySelector('.row-original')?.textContent })",
         );
+        const pageTitleRequests = provider.calls.slice(callsBeforePage).map((call) => call.ids);
+        check(
+          'browser: the library page gets the work title translated and shows it above the original',
+          row.title === `${TRANSLATION_MARK}${novel.title}` &&
+            row.original === novel.title &&
+            pageTitleRequests.length === 1 &&
+            pageTitleRequests[0].join() === 'title' &&
+            !(await browser.evaluate(OVERFLOWS)),
+          { ...row, providerRequests: pageTitleRequests, screenshot: await browser.screenshot('library') },
+        );
+        const callsBeforeReading = provider.calls.length;
 
         await browser.evaluate("document.querySelector('.row').click()");
         await browser.until('the chapter list to render', "document.querySelectorAll('.row-number').length > 0");
@@ -680,8 +722,8 @@ const main = async () => {
         ).then(() => true, () => false);
         check(
           'browser: the chapter links at the end of the text and in the toolbar open chapters from the cache',
-          toolbarLeads && provider.calls.length === callsBeforeDisabled,
-          { providerCalls: provider.calls.length - callsBeforeDisabled },
+          toolbarLeads && provider.calls.length === callsBeforeReading,
+          { providerCalls: provider.calls.length - callsBeforeReading },
         );
 
         // An untranslated chapter. The provider is slowed down so that every state of
@@ -734,6 +776,25 @@ const main = async () => {
     } else {
       console.log(`SKIP  browser checks (no Chrome at ${CHROME})`);
     }
+
+    // The title is translated once: by the page above, or by this request when no
+    // browser ran. A request with nothing missing reaches no provider.
+    const callsBeforeAsking = provider.calls.length;
+    await askForTitles();
+    const titled = await waitFor('the work title to be translated', async () => {
+      const entry = (await reader({ pathname: '/api/library' })).json.find(sameWork);
+      return entry?.translatedTitle ? entry : null;
+    }, 30_000, 300).catch(() => null);
+    const nothingMissing = await askForTitles();
+    await sleep(PROVIDER_DELAY_MS + 500);
+    const titleRequests = provider.calls.slice(callsBeforeTitles).filter((call) => call.ids.join() === 'title');
+    check(
+      'a work title is translated by one provider request, and a later request finds nothing missing',
+      titled?.translatedTitle === `${TRANSLATION_MARK}${novel.title}` &&
+        titleRequests.length === 1 &&
+        nothingMissing.json?.missing === 0,
+      { title: titled?.translatedTitle, titleRequests: titleRequests.length, later: nothingMissing.json, callsHere: provider.calls.length - callsBeforeAsking },
+    );
 
     // A completed chapter must not be bought again when the cache no longer matches it,
     // as after batch translation or a changed model or prompt. Only the heading, which

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde::Serialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::commands::parser::{fetch_and_persist_chapter, PersistedParsedChapter};
 use crate::commands::series::stop_request_count;
@@ -347,6 +347,31 @@ pub fn chapter_url_progress(url: &str) -> BackgroundProgress {
         BackgroundProgress::Preparing,
         BackgroundProgress::Translating,
     )
+}
+
+/// A background job that is not a chapter translation. One job of a name runs at a
+/// time, and the job counts against the limits on background work.
+pub(crate) struct BackgroundJob {
+    _claim: InFlightClaim<'static>,
+    _pending: PendingJob<'static>,
+}
+
+/// `None` when a job of that name already runs, or when too many jobs run or wait.
+pub(crate) fn try_begin_job(name: &str) -> Option<BackgroundJob> {
+    let claim = try_claim(in_flight(), &format!("job:{name}"))?;
+    let pending = PendingJob::enter(&PENDING_JOBS, MAX_PENDING_JOBS)?;
+    Some(BackgroundJob {
+        _claim: claim,
+        _pending: pending,
+    })
+}
+
+impl BackgroundJob {
+    /// Waits for a place among the jobs that fetch or translate at the same time. The
+    /// place is given back when the returned permit is dropped.
+    pub(crate) async fn running_slot(&self) -> Option<SemaphorePermit<'static>> {
+        RUNNING_JOBS.acquire().await.ok()
+    }
 }
 
 /// Held by whichever task is translating a chapter. Dropping it lets the next one start.

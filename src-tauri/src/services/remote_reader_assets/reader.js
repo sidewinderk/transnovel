@@ -112,6 +112,11 @@ const PROGRESS_INTERVAL_MS = 1500;
 const POSITION_SAVE_DELAY_MS = 400;
 // Space, in px, between the bar and the paragraph that a saved place is restored to.
 const PLACE_GAP = 8;
+// The library is read again this often, this many times, while titles are translated.
+const TITLE_RETRY_MS = 5000;
+const TITLE_RETRIES = 6;
+// A work whose title did not arrive is asked for again after this time.
+const TITLE_ASK_AGAIN_MS = 10 * 60 * 1000;
 // A chapter request that lost its connection is sent again this often. The Mac keeps
 // translating meanwhile, and a phone drops a long request when it is locked.
 const RECONNECT_MS = 2000;
@@ -146,8 +151,10 @@ let headingObserver = null;
 let observedHeading = null;
 // The chapter list most recently shown or read from, for Back while a chapter loads.
 let lastNovelHash = null;
-// Titles seen in the library, so the chapter list can show its work's title.
+// Titles seen in the library, so the other screens can show a work's title.
 const novelTitles = new Map();
+// When this page last asked the Mac to translate the title of each work.
+const titlesAskedAt = new Map();
 // The chapter on screen: `{ chapter, shown, complete, resumeAt }`. `shown` counts the
 // body paragraphs drawn so far, and `complete` is false while the translation still
 // runs. `resumeAt` is the saved place while its paragraph is not drawn yet, else null.
@@ -483,6 +490,50 @@ const showError = (error, retry) => {
   show(box);
 };
 
+// Reads the library and remembers the work titles for the other screens.
+const fetchLibrary = async () => {
+  const novels = await api('/api/library');
+  for (const novel of novels) {
+    novelTitles.set(novelKey(novel.site, novel.novelId), {
+      title: novel.title,
+      translatedTitle: novel.translatedTitle || null,
+    });
+  }
+  return novels;
+};
+
+// A work's title as an element: the translation when there is one, else the source.
+const titleNode = (tag, className, key, fallback) => {
+  const known = novelTitles.get(key);
+  if (known && known.translatedTitle) return el(tag, className, known.translatedTitle);
+  const title = (known && known.title) || fallback;
+  return title ? ja(el(tag, className, title)) : null;
+};
+
+const libraryList = (novels) => {
+  const list = el('ul', 'list');
+  for (const novel of novels) {
+    const link = el('a', 'row');
+    link.href = novelHash(novel.site, novel.novelId);
+    const main = el('span', 'row-main');
+    main.append(titleNode('span', 'row-title', novelKey(novel.site, novel.novelId), novel.title));
+    if (novel.translatedTitle) main.append(ja(el('span', 'row-original', novel.title)));
+    main.append(el('span', 'row-meta', [
+      SITE_LABELS[novel.site] || novel.site,
+      novel.author,
+      t.translatedCount(novel.translatedChapterCount),
+    ].filter(Boolean).join(' · ')));
+    link.append(main);
+    if (novel.newEpisodeCount > 0) {
+      link.append(el('span', 'badge badge-new', t.newCount(novel.newEpisodeCount)));
+    }
+    const item = el('li');
+    item.append(link);
+    list.append(item);
+  }
+  return list;
+};
+
 // The chapter most recently read on this device, over every work.
 const latestRead = () => Object.entries(storage.get('lastRead', {}))
   .filter(([, last]) => last && last.url)
@@ -494,7 +545,7 @@ const renderLibrary = async () => {
   show(notice(null, t.loading, true));
   let novels;
   try {
-    novels = await api('/api/library');
+    novels = await fetchLibrary();
   } catch (error) {
     if (current === generation) showError(error, renderLibrary);
     return;
@@ -505,37 +556,54 @@ const renderLibrary = async () => {
     show(heading, notice(t.emptyLibraryTitle, t.emptyLibrary));
     return;
   }
-  const nodes = [heading];
-  const latest = latestRead();
-  if (latest) {
-    const [, last] = latest;
-    const resume = el('a', 'resume button button-filled', t.continueReading(last.novelTitle || '', last.chapterNumber));
-    resume.href = readHash(last.url);
-    nodes.push(resume);
-  }
-  const list = el('ul', 'list');
-  for (const novel of novels) {
-    novelTitles.set(novelKey(novel.site, novel.novelId), novel.title);
-    const link = el('a', 'row');
-    link.href = novelHash(novel.site, novel.novelId);
-    const main = el('span', 'row-main');
-    main.append(
-      ja(el('span', 'row-title', novel.title)),
-      el('span', 'row-meta', [
-        SITE_LABELS[novel.site] || novel.site,
-        novel.author,
-        t.translatedCount(novel.translatedChapterCount),
-      ].filter(Boolean).join(' · ')),
-    );
-    link.append(main);
-    if (novel.newEpisodeCount > 0) {
-      link.append(el('span', 'badge badge-new', t.newCount(novel.newEpisodeCount)));
+  // The work titles change when their translations arrive, so these two are redrawn.
+  const draw = () => {
+    const nodes = [];
+    const latest = latestRead();
+    if (latest) {
+      const [key, last] = latest;
+      const known = novelTitles.get(key);
+      const title = (known && (known.translatedTitle || known.title)) || last.novelTitle || '';
+      const resume = el('a', 'resume button button-filled', t.continueReading(title, last.chapterNumber));
+      resume.href = readHash(last.url);
+      nodes.push(resume);
     }
-    const item = el('li');
-    item.append(link);
-    list.append(item);
+    nodes.push(libraryList(novels));
+    return nodes;
+  };
+  // A work without a stored title is listed under its ID, which the Mac does not translate.
+  const missingTitles = () => novels
+    .filter((novel) => !novel.translatedTitle && novel.title !== novel.novelId)
+    .map((novel) => novelKey(novel.site, novel.novelId));
+  let drawn = draw();
+  show(heading, ...drawn);
+
+  // The Mac translates a title only when it is asked to. A work is not asked for again
+  // for a while: a title that fails must not cost a request on every visit. The
+  // library is then read again a few times. The rows are replaced only when a title
+  // arrived, so that a row which is being pressed or has the focus is left alone.
+  for (let attempt = 0; attempt < TITLE_RETRIES; attempt += 1) {
+    const missing = missingTitles();
+    if (missing.length === 0) return;
+    const now = Date.now();
+    if (missing.some((key) => now - (titlesAskedAt.get(key) || 0) > TITLE_ASK_AGAIN_MS)) {
+      for (const key of missing) titlesAskedAt.set(key, now);
+      api('/api/library/titles', {}).catch(() => {});
+    }
+    await sleep(TITLE_RETRY_MS);
+    if (current !== generation) return;
+    try {
+      novels = await fetchLibrary();
+    } catch {
+      return;
+    }
+    if (current !== generation) return;
+    if (missingTitles().length !== missing.length) {
+      for (const node of drawn) node.remove();
+      drawn = draw();
+      heading.after(...drawn);
+    }
   }
-  show(...nodes, list);
 };
 
 const renderNovel = async (site, novelId) => {
@@ -551,21 +619,16 @@ const renderNovel = async (site, novelId) => {
       api(`/api/novels/${encodeURIComponent(site)}/${encodeURIComponent(novelId)}/chapters`),
       // The title is unknown when this screen is opened directly. The list still
       // renders without it, so a failure here is ignored.
-      novelTitles.has(key) || (last && last.novelTitle)
-        ? null
-        : api('/api/library').then((novels) => {
-            for (const novel of novels) {
-              novelTitles.set(novelKey(novel.site, novel.novelId), novel.title);
-            }
-          }, () => {}),
+      novelTitles.has(key) ? null : fetchLibrary().catch(() => {}),
     ]);
   } catch (error) {
     if (current === generation) showError(error, () => renderNovel(site, novelId));
     return;
   }
   if (current !== generation) return;
-  const title = novelTitles.get(key) || (last && last.novelTitle);
-  const nodes = [title ? ja(el('h1', 'large-title', title)) : el('h1', 'large-title', t.chapters)];
+  const nodes = [
+    titleNode('h1', 'large-title', key, last && last.novelTitle) || el('h1', 'large-title', t.chapters),
+  ];
   if (last && last.url) {
     const resume = el('a', 'resume button button-filled', t.resume(last.chapterNumber));
     resume.href = readHash(last.url);
@@ -660,7 +723,8 @@ const renderChapter = (chapter, shown, complete, percent = 0) => {
   };
 
   const head = el('header', 'chapter-head');
-  if (chapter.novelTitle) head.append(ja(el('p', 'chapter-novel', chapter.novelTitle)));
+  const novelTitle = titleNode('p', 'chapter-novel', key, chapter.novelTitle);
+  if (novelTitle) head.append(novelTitle);
   head.append(chapter.translatedTitle
     ? el('h1', 'chapter-title', chapter.translatedTitle)
     : ja(el('h1', 'chapter-title', chapter.title)));
@@ -688,6 +752,17 @@ const renderChapter = (chapter, shown, complete, percent = 0) => {
   scrollToParagraph(resumeAt < shown ? resumeAt : 0);
   syncToolbar();
   savePosition();
+
+  // A chapter opened directly has no translated work title yet.
+  if (!novelTitles.has(key)) {
+    fetchLibrary().then(() => {
+      const drawn = view.querySelector('.chapter-novel');
+      const title = titleNode('p', 'chapter-novel', key, chapter.novelTitle);
+      if (drawn && title && reading !== null && reading.chapter.url === chapter.url) {
+        drawn.replaceWith(title);
+      }
+    }, () => {});
+  }
 };
 
 // Adds what was translated since the chapter was drawn, without moving the text.
