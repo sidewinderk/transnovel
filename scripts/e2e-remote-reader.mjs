@@ -13,6 +13,9 @@
 // Writes .reports/remote-reader-e2e.json and exits non-zero when a check fails.
 // When Google Chrome is installed, the reader page is also driven in headless Chrome at a
 // phone-sized viewport, and screenshots are saved next to the report.
+//
+// Limits: taps are sent as mouse events, so the delivery of touch taps in Safari on iOS
+// is not covered.
 
 import { execFile, spawn } from 'node:child_process';
 import dgram from 'node:dgram';
@@ -276,6 +279,13 @@ const main = async () => {
       evaluate,
       open: (hash) => page('Page.navigate', { url: `http://${tailscaleAddress}:${readerPort}/${hash}` }),
       until: (description, expression) => waitFor(description, () => evaluate(expression), 30_000, 200),
+      // A tap at a place given as fractions of the viewport. It goes through the
+      // browser's own hit testing, as a finger does.
+      tap: async (xFraction, yFraction = 0.5) => {
+        const point = { x: Math.round(390 * xFraction), y: Math.round(844 * yFraction), button: 'left', clickCount: 1 };
+        await page('Input.dispatchMouseEvent', { type: 'mousePressed', ...point });
+        await page('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point });
+      },
       screenshot: async (name) => {
         const { data } = await page('Page.captureScreenshot', { format: 'png' });
         const file = path.join(reportDir, `remote-reader-${name}.png`);
@@ -511,6 +521,78 @@ const main = async () => {
           { ...shown, expected: third.json.paragraphs.length, screenshot: await browser.screenshot('chapter') },
         );
 
+        // Reading controls. A tap in the middle shows or hides the bars, a tap near an
+        // edge turns one page, and the toolbar shows where the reader is.
+        const barsHidden = "document.body.classList.contains('chrome-hidden')";
+        const status = "document.getElementById('toolbar-status').textContent";
+        const statusAtTop = await browser.evaluate(status);
+        check(
+          'browser: the toolbar shows the chapter number, how much is read, and both neighbor chapters',
+          statusAtTop === `${third.json.chapterNumber}화 · 0%` &&
+            (await browser.evaluate(
+              "!document.getElementById('toolbar').hidden && document.getElementById('toolbar-prev').hash.startsWith('#/read/') && document.getElementById('toolbar-next').hash.startsWith('#/read/')",
+            )),
+          { status: statusAtTop },
+        );
+        await browser.tap(0.5);
+        const hiddenAfterTap = await browser.evaluate(barsHidden);
+        await browser.until('the bars to fade out', "getComputedStyle(document.getElementById('toolbar')).opacity === '0'");
+        const textOnly = await browser.screenshot('chapter-text-only');
+        await browser.tap(0.5);
+        check(
+          'browser: a tap in the middle hides the bars and the next tap shows them',
+          hiddenAfterTap && !(await browser.evaluate(barsHidden)),
+          { screenshot: textOnly },
+        );
+        // The bars are shown, so the text under the toolbar is not counted as read.
+        const pageStep = (844 - (await browser.evaluate("document.getElementById('toolbar').offsetHeight"))) * 0.88;
+        await browser.tap(0.9);
+        const forward = await browser
+          .until('one page forward', `Math.abs(window.scrollY - ${pageStep}) < 2`)
+          .then(() => true, () => false);
+        const hiddenWhilePaging = await browser.evaluate(barsHidden);
+        const statusAfterPage = await browser.evaluate(status);
+        await browser.tap(0.1);
+        const backward = await browser.until('one page back', 'window.scrollY === 0').then(() => true, () => false);
+        check(
+          'browser: a tap near the right edge turns one page forward, and one near the left edge turns it back',
+          forward && backward && hiddenWhilePaging && statusAfterPage !== statusAtTop,
+          { scrolledTo: forward ? pageStep : await browser.evaluate('window.scrollY'), statusAfterPage },
+        );
+
+        // The place in the chapter is kept on the device. Leaving the chapter must not
+        // change it: Back scrolls and re-lays the page before the chapter is replaced.
+        const savedPlace = `(JSON.parse(localStorage.getItem('lastRead') || '{}')[${JSON.stringify(`${site}:${novelId}`)}] || {}).paragraph`;
+        const pixelsBelowBar = (paragraph) => browser.evaluate(
+          `(() => { const node = document.querySelector('.paragraph[data-index="${paragraph}"]'); return Math.round(node.getBoundingClientRect().top - document.getElementById('bar').offsetHeight); })()`,
+        );
+        await browser.evaluate('window.scrollTo(0, 2600)');
+        await sleep(1000);
+        const savedParagraph = await browser.evaluate(savedPlace);
+        await browser.evaluate('history.back()');
+        await browser.until('the chapter list after Back', "document.querySelectorAll('.row-number').length > 0");
+        await sleep(600);
+        const savedAfterBack = await browser.evaluate(savedPlace);
+        await browser.evaluate('history.forward()');
+        await browser.until('the chapter after Forward', "document.querySelectorAll('.paragraph').length > 0");
+        const afterForward = savedParagraph > 0 ? await pixelsBelowBar(savedParagraph) : null;
+        check(
+          'browser: leaving a chapter with Back keeps its saved place, and coming back returns to it',
+          savedParagraph > 0 && savedAfterBack === savedParagraph && afterForward >= 0 && afterForward <= 16,
+          { paragraph: savedParagraph, afterBack: savedAfterBack, pixelsBelowBar: afterForward },
+        );
+        await browser.evaluate('window.beforeReload = true; location.reload()');
+        await browser.until(
+          'the chapter to render after the reload',
+          "window.beforeReload === undefined && document.querySelectorAll('.paragraph').length > 0",
+        );
+        const restored = await pixelsBelowBar(savedParagraph);
+        check(
+          'browser: a reloaded chapter returns to the paragraph that was being read',
+          savedParagraph > 0 && restored >= 0 && restored <= 16 && (await browser.evaluate('window.scrollY')) > 0,
+          { paragraph: savedParagraph, pixelsBelowBar: restored, screenshot: await browser.screenshot('chapter-restored') },
+        );
+
         // The toggle is in the display options, which open from the bar.
         await browser.evaluate("document.getElementById('reader-options').click()");
         const optionsOpen = await browser.evaluate("!document.getElementById('options-panel').hidden");
@@ -527,9 +609,14 @@ const main = async () => {
           'the previous chapter to render',
           `document.querySelector('.chapter-title')?.textContent === ${JSON.stringify(`${TRANSLATION_MARK}${second.json.title}`)}`,
         );
+        await browser.evaluate("document.getElementById('toolbar-next').click()");
+        const toolbarLeads = await browser.until(
+          'the next chapter to render',
+          `document.querySelector('.chapter-title')?.textContent === ${JSON.stringify(`${TRANSLATION_MARK}${third.json.title}`)}`,
+        ).then(() => true, () => false);
         check(
-          'browser: the previous-chapter link opens the previous chapter from the cache',
-          provider.calls.length === callsBeforeDisabled,
+          'browser: the chapter links at the end of the text and in the toolbar open chapters from the cache',
+          toolbarLeads && provider.calls.length === callsBeforeDisabled,
           { providerCalls: provider.calls.length - callsBeforeDisabled },
         );
       } finally {

@@ -17,6 +17,8 @@ const MESSAGES = {
     loading: '불러오는 중…',
     opening: '화를 여는 중',
     openingDetail: '미번역 화는 Mac에서 번역합니다.',
+    continueReading: (title, number) => `이어 읽기 · ${title} ${number}화`,
+    readingStatus: (number, percent) => `${number}화 · ${percent}%`,
     elapsed: (seconds) => `${seconds}초`,
     failed: '불러오지 못했습니다.',
     retry: '다시 시도',
@@ -54,6 +56,8 @@ const MESSAGES = {
     loading: 'Loading…',
     opening: 'Opening the Chapter',
     openingDetail: 'An untranslated chapter is translated on the Mac.',
+    continueReading: (title, number) => `Continue · ${title} Ch. ${number}`,
+    readingStatus: (number, percent) => `Ch. ${number} · ${percent}%`,
     elapsed: (seconds) => `${seconds}s`,
     failed: 'Could not load.',
     retry: 'Retry',
@@ -89,6 +93,18 @@ const SITE_LABELS = {
 // Relative to the 17 px body size: 15, 17, 19, 21, 23, 26, and 30 px.
 const FONT_STEPS = [0.882, 1, 1.118, 1.235, 1.353, 1.529, 1.765];
 const DEFAULT_FONT_STEP = 2;
+// A tap in the left or right part of the screen turns a page; the middle shows or
+// hides the bars.
+const TAP_ZONE = 0.3;
+// A page turn keeps a few lines of the last screen in view.
+const PAGE_STEP = 0.88;
+const POSITION_SAVE_DELAY_MS = 400;
+// Space, in px, between the bar and the paragraph that a saved place is restored to.
+const PLACE_GAP = 8;
+
+// Every screen is drawn after a request, so the browser cannot restore its scrolling.
+// Left on, it would scroll a chapter that is about to be replaced.
+history.scrollRestoration = 'manual';
 
 // Replaced by the desktop app's UI language before the first screen is drawn.
 let t = MESSAGES.ko;
@@ -102,6 +118,11 @@ const originalToggle = document.getElementById('toggle-original');
 const fontSmaller = document.getElementById('font-smaller');
 const fontLarger = document.getElementById('font-larger');
 const themeColor = document.getElementById('theme-color');
+const toolbar = document.getElementById('toolbar');
+const toolbarPrev = document.getElementById('toolbar-prev');
+const toolbarNext = document.getElementById('toolbar-next');
+const toolbarStatus = document.getElementById('toolbar-status');
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 // Incremented on every navigation so a slow response cannot overwrite a newer screen.
 let generation = 0;
@@ -112,6 +133,10 @@ let observedHeading = null;
 let lastNovelHash = null;
 // Titles seen in the library, so the chapter list can show its work's title.
 const novelTitles = new Map();
+// The chapter on screen: `{ chapter }`. Null on every other screen and while a chapter
+// loads.
+let reading = null;
+let positionTimer = null;
 
 const storage = {
   get(key, fallback) {
@@ -179,12 +204,46 @@ const applyFontStep = (step) => {
   return clamped;
 };
 
+const isChromeHidden = () => document.body.classList.contains('chrome-hidden');
+
+// The paragraph at the top of the visible text. The place in a chapter is kept as a
+// paragraph, so it survives another text size, device width, or original toggle.
+const firstVisibleParagraph = () => {
+  const top = isChromeHidden() ? 0 : bar.offsetHeight;
+  let index = 0;
+  for (const node of view.querySelectorAll('.paragraph')) {
+    index = Number(node.dataset.index);
+    if (node.getBoundingClientRect().bottom > top) break;
+  }
+  return index;
+};
+
+const scrollToParagraph = (index) => {
+  const node = index > 0 ? view.querySelector(`.paragraph[data-index="${index}"]`) : null;
+  if (node === null) {
+    window.scrollTo(0, 0);
+    return;
+  }
+  window.scrollTo(0, node.getBoundingClientRect().top + window.scrollY - bar.offsetHeight - PLACE_GAP);
+};
+
+// Runs a change that moves the text, and puts the same paragraph back at the top.
+const keepingPlace = (change) => {
+  const index = reading === null ? 0 : firstVisibleParagraph();
+  change();
+  if (reading !== null) scrollToParagraph(index);
+};
+
 let fontStep = applyFontStep(storage.get('fontStep', DEFAULT_FONT_STEP));
 fontSmaller.addEventListener('click', () => {
-  fontStep = applyFontStep(fontStep - 1);
+  keepingPlace(() => {
+    fontStep = applyFontStep(fontStep - 1);
+  });
 });
 fontLarger.addEventListener('click', () => {
-  fontStep = applyFontStep(fontStep + 1);
+  keepingPlace(() => {
+    fontStep = applyFontStep(fontStep + 1);
+  });
 });
 
 let showOriginal = storage.get('showOriginal', false) === true;
@@ -194,11 +253,94 @@ const setOptionsOpen = (open) => {
   optionsButton.setAttribute('aria-expanded', String(open));
 };
 optionsButton.addEventListener('click', () => setOptionsOpen(optionsPanel.hidden));
+// True for the tap that closed the display options or ended a text selection, so it
+// does nothing else.
+let tapClosedOptions = false;
+let tapEndedSelection = false;
 // `pointerdown`, because Safari on iOS sends no `click` for a tap on plain content.
 document.addEventListener('pointerdown', (event) => {
+  tapClosedOptions = false;
+  // By the time of the click, the browser has already cleared the selection.
+  tapEndedSelection = !getSelection().isCollapsed;
   if (!optionsPanel.contains(event.target) && !optionsButton.contains(event.target)) {
+    tapClosedOptions = !optionsPanel.hidden;
     setOptionsOpen(false);
   }
+});
+
+// The bars can only be hidden while a chapter is on screen.
+const setChromeHidden = (hidden) => {
+  document.body.classList.toggle('chrome-hidden', hidden && reading !== null);
+  if (hidden) setOptionsOpen(false);
+};
+// A hidden bar keeps its controls in the focus order. Focus brings the bars back.
+bar.addEventListener('focusin', () => setChromeHidden(false));
+toolbar.addEventListener('focusin', () => setChromeHidden(false));
+
+const turnPage = (direction) => {
+  const end = document.documentElement.scrollHeight - window.innerHeight;
+  if (direction > 0 ? window.scrollY >= end - 1 : window.scrollY <= 0) {
+    // No page is left in this direction. The bars hold the way to the neighbor chapter.
+    setChromeHidden(false);
+    return;
+  }
+  // The step is measured on the text that is readable now. Going forward, the text
+  // under the toolbar has not been read; going back, neither has the text under the
+  // bar. The bars are hidden after the turn, so only the strip over the status bar
+  // area (`body::before`) still covers text then.
+  const strip = parseFloat(getComputedStyle(document.body, '::before').height) || 0;
+  const shown = !isChromeHidden();
+  const readable = direction > 0
+    ? window.innerHeight - (shown ? toolbar.offsetHeight : 0) - strip
+    : window.innerHeight - (shown ? bar.offsetHeight : strip);
+  setChromeHidden(true);
+  window.scrollBy({
+    top: direction * readable * PAGE_STEP,
+    behavior: reducedMotion.matches ? 'auto' : 'smooth',
+  });
+};
+
+document.addEventListener('click', (event) => {
+  if (reading === null || tapClosedOptions || tapEndedSelection) return;
+  if (event.target.closest('a, button, [role="link"], .bar, .toolbar')) return;
+  // Nor is the end of a drag that selected text a command.
+  if (!getSelection().isCollapsed) return;
+  const position = event.clientX / window.innerWidth;
+  if (position < TAP_ZONE) turnPage(-1);
+  else if (position > 1 - TAP_ZONE) turnPage(1);
+  else setChromeHidden(!isChromeHidden());
+});
+
+// How far the reader is through the chapter, in percent.
+const readPercent = () => {
+  const end = document.documentElement.scrollHeight - window.innerHeight;
+  return Math.round((end <= 0 ? 1 : Math.min(Math.max(window.scrollY / end, 0), 1)) * 100);
+};
+
+const syncToolbar = () => {
+  if (reading === null) return;
+  const status = t.readingStatus(reading.chapter.chapterNumber, readPercent());
+  if (toolbarStatus.textContent !== status) toolbarStatus.textContent = status;
+};
+
+const savePosition = () => {
+  if (reading === null) return;
+  const { chapter } = reading;
+  const lastRead = storage.get('lastRead', {});
+  lastRead[novelKey(chapter.site, chapter.novelId)] = {
+    url: chapter.url,
+    chapterNumber: chapter.chapterNumber,
+    novelTitle: chapter.novelTitle,
+    paragraph: firstVisibleParagraph(),
+    at: Date.now(),
+  };
+  storage.set('lastRead', lastRead);
+};
+// The page can be closed without warning on a phone, so the place is also saved
+// whenever the page goes to the background.
+window.addEventListener('pagehide', savePosition);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') savePosition();
 });
 // Safari on iOS applies `:active` styles only when a touch listener exists.
 document.addEventListener('touchstart', () => {}, { passive: true });
@@ -212,6 +354,10 @@ document.addEventListener('keydown', (event) => {
 // The scroll edge effect is only needed once content is under the bar.
 window.addEventListener('scroll', () => {
   bar.classList.toggle('bar-scrolled', window.scrollY > 0);
+  if (reading === null) return;
+  syncToolbar();
+  clearTimeout(positionTimer);
+  positionTimer = setTimeout(savePosition, POSITION_SAVE_DELAY_MS);
 }, { passive: true });
 
 // Keeps the browser chrome in the color of the page behind the bar.
@@ -231,6 +377,18 @@ const setBar = ({ screen, back = null, options = false }) => {
   optionsButton.hidden = !options;
   setOptionsOpen(false);
   syncThemeColor();
+};
+
+const setToolbarLink = (link, url) => {
+  if (url) {
+    link.href = readHash(url);
+    link.removeAttribute('role');
+    link.removeAttribute('aria-disabled');
+  } else {
+    link.removeAttribute('href');
+    link.setAttribute('role', 'link');
+    link.setAttribute('aria-disabled', 'true');
+  }
 };
 
 const stopOpeningTimer = () => {
@@ -253,8 +411,15 @@ const observeHeading = () => {
 // The bar height includes the top safe area, which changes when the device rotates.
 window.addEventListener('resize', observeHeading);
 
+// Draws a screen. A chapter is set as `reading` by its caller afterwards.
 const show = (...nodes) => {
   stopOpeningTimer();
+  // The place is not measured here. The screen that is about to be replaced may be
+  // laid out for the next one already, and the place was saved when scrolling stopped.
+  clearTimeout(positionTimer);
+  reading = null;
+  toolbar.hidden = true;
+  setChromeHidden(false);
   bar.classList.remove('bar-title-visible');
   view.replaceChildren(...nodes);
   observedHeading = view.querySelector('h1');
@@ -286,6 +451,11 @@ const showError = (error, retry) => {
   show(box);
 };
 
+// The chapter most recently read on this device, over every work.
+const latestRead = () => Object.entries(storage.get('lastRead', {}))
+  .filter(([, last]) => last && last.url)
+  .sort(([, a], [, b]) => (b.at || 0) - (a.at || 0))[0];
+
 const renderLibrary = async () => {
   const current = ++generation;
   setBar({ screen: 'library' });
@@ -302,6 +472,14 @@ const renderLibrary = async () => {
   if (novels.length === 0) {
     show(heading, notice(t.emptyLibraryTitle, t.emptyLibrary));
     return;
+  }
+  const nodes = [heading];
+  const latest = latestRead();
+  if (latest) {
+    const [, last] = latest;
+    const resume = el('a', 'resume button button-filled', t.continueReading(last.novelTitle || '', last.chapterNumber));
+    resume.href = readHash(last.url);
+    nodes.push(resume);
   }
   const list = el('ul', 'list');
   for (const novel of novels) {
@@ -325,7 +503,7 @@ const renderLibrary = async () => {
     item.append(link);
     list.append(item);
   }
-  show(heading, list);
+  show(...nodes, list);
 };
 
 const renderNovel = async (site, novelId) => {
@@ -397,20 +575,27 @@ const pagerLink = (className, style, label, url) => {
   return link;
 };
 
+// A body paragraph. `data-index` is its place in the chapter, for the reading position.
+const paragraphNodes = (paragraph, index) => {
+  const text = paragraph.translated
+    ? el('p', 'paragraph', paragraph.translated)
+    : ja(el('p', 'paragraph', paragraph.original));
+  text.dataset.index = index;
+  return showOriginal && paragraph.translated
+    ? [text, ja(el('p', 'paragraph-original', paragraph.original))]
+    : [text];
+};
+
 const renderChapterBody = (chapter) => {
   const body = el('div', 'chapter-body');
-  for (const paragraph of chapter.paragraphs) {
-    body.append(paragraph.translated
-      ? el('p', 'paragraph', paragraph.translated)
-      : ja(el('p', 'paragraph', paragraph.original)));
-    if (showOriginal && paragraph.translated) {
-      body.append(ja(el('p', 'paragraph-original', paragraph.original)));
-    }
-  }
+  chapter.paragraphs.forEach((paragraph, index) => {
+    body.append(...paragraphNodes(paragraph, index));
+  });
   return body;
 };
 
 const renderChapter = (chapter) => {
+  const key = novelKey(chapter.site, chapter.novelId);
   lastNovelHash = novelHash(chapter.site, chapter.novelId);
   setBar({ screen: 'reader', back: { href: lastNovelHash, label: t.chapters }, options: true });
   originalToggle.setAttribute('aria-checked', String(showOriginal));
@@ -418,9 +603,11 @@ const renderChapter = (chapter) => {
     showOriginal = !showOriginal;
     storage.set('showOriginal', showOriginal);
     originalToggle.setAttribute('aria-checked', String(showOriginal));
-    view.querySelector('.chapter-body').replaceWith(renderChapterBody(chapter));
-    const source = view.querySelector('.chapter-source');
-    if (source) source.hidden = !showOriginal;
+    keepingPlace(() => {
+      view.querySelector('.chapter-body').replaceWith(renderChapterBody(chapter));
+      const source = view.querySelector('.chapter-source');
+      if (source) source.hidden = !showOriginal;
+    });
   };
 
   const head = el('header', 'chapter-head');
@@ -440,6 +627,10 @@ const renderChapter = (chapter) => {
     head.append(source);
   }
 
+  // Read before the screen is drawn: drawing it scrolls, and scrolling saves the place.
+  const last = storage.get('lastRead', {})[key];
+  const resumeAt = last && last.url === chapter.url ? last.paragraph || 0 : 0;
+
   const pager = el('nav', 'pager');
   pager.append(
     pagerLink('pager-prev', 'button-tinted', t.prev, chapter.prevUrl),
@@ -447,7 +638,13 @@ const renderChapter = (chapter) => {
   );
 
   show(head, renderChapterBody(chapter), pager);
-  window.scrollTo(0, 0);
+  reading = { chapter };
+  setToolbarLink(toolbarPrev, chapter.prevUrl);
+  setToolbarLink(toolbarNext, chapter.nextUrl);
+  toolbar.hidden = false;
+  scrollToParagraph(resumeAt);
+  syncToolbar();
+  savePosition();
 };
 
 const openChapter = async (url) => {
@@ -478,13 +675,6 @@ const openChapter = async (url) => {
   }
   if (current !== generation) return;
 
-  const lastRead = storage.get('lastRead', {});
-  lastRead[novelKey(chapter.site, chapter.novelId)] = {
-    url: chapter.url,
-    chapterNumber: chapter.chapterNumber,
-    novelTitle: chapter.novelTitle,
-  };
-  storage.set('lastRead', lastRead);
   renderChapter(chapter);
 
   if (chapter.nextUrl) {
@@ -529,6 +719,10 @@ const start = async () => {
   for (const glyph of document.querySelectorAll('.glyph-small, .glyph-large')) {
     glyph.textContent = t.glyph;
   }
+  document.getElementById('toolbar-prev-label').textContent = t.prev;
+  document.getElementById('toolbar-next-label').textContent = t.next;
+  toolbarPrev.setAttribute('aria-label', t.prev);
+  toolbarNext.setAttribute('aria-label', t.next);
   window.addEventListener('hashchange', route);
   route();
 };
