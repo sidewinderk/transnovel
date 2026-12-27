@@ -724,6 +724,41 @@ body[data-screen="reader"] main {
   margin-top: 0.75rem;
 }
 
+.button[aria-disabled="true"] {
+  background: var(--fill);
+  color: var(--label-tertiary);
+}
+
+.button[aria-disabled="true"]:active {
+  opacity: 1;
+}
+
+/* How much of an untranslated chapter is translated so far. */
+.notice-percent {
+  margin: 0.25rem 0 0;
+  font-size: 2.471rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.progress {
+  width: min(100%, 15rem);
+  height: 6px;
+  margin: 0.25rem 0;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--fill);
+}
+
+.progress-value {
+  width: calc(var(--progress, 0) * 1%);
+  height: 100%;
+  border-radius: 3px;
+  background: var(--tint);
+  transition: width 0.3s ease;
+}
+
 /* Activity indicator: eight spokes that fade around the circle. */
 .spinner {
   width: 28px;
@@ -801,6 +836,22 @@ body[data-screen="reader"] main {
   font-size: 0.85em;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+/* Under the text of a chapter that is read while its translation still runs. */
+.chapter-progress {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 2.5rem;
+  color: var(--label-secondary);
+  font-size: 0.882rem;
+  text-align: center;
+}
+
+.chapter-progress p {
+  margin: 0;
 }
 
 /* Two columns; the buttons stack when a large text size leaves no room for both. */

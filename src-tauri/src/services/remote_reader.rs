@@ -28,9 +28,9 @@ use crate::commands::settings::set_setting;
 use crate::db::get_pool;
 use crate::parsers::canonical_source_url;
 use crate::services::background_translation::{
-    is_chapter_url_in_flight, is_prefetch_enabled, redact_credentials,
+    chapter_url_progress, is_chapter_url_in_flight, is_prefetch_enabled, redact_credentials,
     translate_chapter_in_background, wait_until_chapter_url_is_idle, BackgroundChapter,
-    BackgroundTranslationError, ChapterUse, StopMark,
+    BackgroundProgress, BackgroundTranslationError, ChapterUse, StopMark,
 };
 use crate::services::reader_library::{
     list_library_chapters, list_library_novels, LibraryChapter, LibraryNovel,
@@ -247,9 +247,8 @@ struct ChapterRequest {
 }
 
 /// The URL to fetch for a request. Everything after this point uses the returned URL.
-fn source_url(request: &ChapterRequest) -> Result<String, ApiError> {
-    canonical_source_url(&request.url)
-        .ok_or_else(|| BackgroundTranslationError::UnsupportedUrl.into())
+fn source_url(requested: &str) -> Result<String, ApiError> {
+    canonical_source_url(requested).ok_or_else(|| BackgroundTranslationError::UnsupportedUrl.into())
 }
 
 async fn guard_and_harden(
@@ -330,7 +329,7 @@ async fn chapters(
 async fn open_chapter(
     Json(request): Json<ChapterRequest>,
 ) -> Result<Json<BackgroundChapter>, ApiError> {
-    let url = source_url(&request)?;
+    let url = source_url(&request.url)?;
     // Taken before the wait: a Stop that ends the job this request waits for must end
     // this request too, or it would translate the stopped chapter again.
     let requested = StopMark::now();
@@ -352,10 +351,53 @@ async fn open_chapter(
     Ok(Json(chapter))
 }
 
+#[derive(Debug, Deserialize)]
+struct ProgressRequest {
+    url: String,
+    /// How many translated entries the page already shows. With it, the answer carries
+    /// the chapter when more are translated, so a page that only shows the percentage
+    /// does not download the text every time.
+    have: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProgressAnswer {
+    state: &'static str,
+    translated: usize,
+    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chapter: Option<BackgroundChapter>,
+}
+
+/// Where the translation started by `open_chapter` or `prefetch_chapter` stands. It
+/// starts no work, so a page can ask often.
+async fn chapter_progress(
+    Json(request): Json<ProgressRequest>,
+) -> Result<Json<ProgressAnswer>, ApiError> {
+    let url = source_url(&request.url)?;
+    let answer = |state, translated, total, chapter| ProgressAnswer {
+        state,
+        translated,
+        total,
+        chapter,
+    };
+    Ok(Json(match chapter_url_progress(&url) {
+        BackgroundProgress::Idle => answer("idle", 0, 0, None),
+        BackgroundProgress::Preparing => answer("preparing", 0, 0, None),
+        BackgroundProgress::Translating(progress) => {
+            let chapter = request
+                .have
+                .is_some_and(|have| progress.translated > have)
+                .then(|| progress.chapter.clone());
+            answer("translating", progress.translated, progress.total, chapter)
+        }
+    }))
+}
+
 async fn prefetch_chapter(
     Json(request): Json<ChapterRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let url = source_url(&request)?;
+    let url = source_url(&request.url)?;
     let enabled = is_prefetch_enabled()
         .await
         .map_err(|error| ApiError::internal("prefetch setting", error))?;
@@ -388,6 +430,7 @@ fn router(state: ReaderState) -> Router {
         .route("/api/library", get(library))
         .route("/api/novels/{site}/{novel_id}/chapters", get(chapters))
         .route("/api/chapter", post(open_chapter))
+        .route("/api/chapter/progress", post(chapter_progress))
         .route("/api/prefetch", post(prefetch_chapter))
         .layer(middleware::from_fn_with_state(state, guard_and_harden))
 }
@@ -741,6 +784,11 @@ mod tests {
             ),
             (
                 "POST",
+                "/api/chapter/progress",
+                Some(r#"{"url":"https://ncode.syosetu.com/n1234ab/1/"}"#),
+            ),
+            (
+                "POST",
                 "/api/prefetch",
                 Some(r#"{"url":"https://ncode.syosetu.com/n1234ab/1/"}"#),
             ),
@@ -773,7 +821,7 @@ mod tests {
     #[tokio::test]
     async fn chapter_routes_refuse_urls_outside_the_supported_sites() {
         // These must be refused before any fetch, or the reader becomes a request proxy.
-        for path in ["/api/chapter", "/api/prefetch"] {
+        for path in ["/api/chapter", "/api/chapter/progress", "/api/prefetch"] {
             for url in [
                 "http://127.0.0.1:8080/?next=https://ncode.syosetu.com/n1234ab/5/",
                 "https://ncode.syosetu.com@evil.example/n1234ab/5/",

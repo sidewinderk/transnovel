@@ -17,6 +17,11 @@ const MESSAGES = {
     loading: '불러오는 중…',
     opening: '화를 여는 중',
     openingDetail: '미번역 화는 Mac에서 번역합니다.',
+    untranslated: '미번역',
+    untranslatedDetail: 'Mac에서 번역하는 중입니다.',
+    translatedPercent: (percent) => `번역 ${percent}%`,
+    readNow: '바로 보기',
+    translating: (percent) => `번역 중 · ${percent}%`,
     continueReading: (title, number) => `이어 읽기 · ${title} ${number}화`,
     readingStatus: (number, percent) => `${number}화 · ${percent}%`,
     elapsed: (seconds) => `${seconds}초`,
@@ -56,6 +61,11 @@ const MESSAGES = {
     loading: 'Loading…',
     opening: 'Opening the Chapter',
     openingDetail: 'An untranslated chapter is translated on the Mac.',
+    untranslated: 'Not Translated',
+    untranslatedDetail: 'The Mac is translating this chapter.',
+    translatedPercent: (percent) => `${percent}% translated`,
+    readNow: 'Read Now',
+    translating: (percent) => `Translating · ${percent}%`,
     continueReading: (title, number) => `Continue · ${title} Ch. ${number}`,
     readingStatus: (number, percent) => `Ch. ${number} · ${percent}%`,
     elapsed: (seconds) => `${seconds}s`,
@@ -98,9 +108,14 @@ const DEFAULT_FONT_STEP = 2;
 const TAP_ZONE = 0.3;
 // A page turn keeps a few lines of the last screen in view.
 const PAGE_STEP = 0.88;
+const PROGRESS_INTERVAL_MS = 1500;
 const POSITION_SAVE_DELAY_MS = 400;
 // Space, in px, between the bar and the paragraph that a saved place is restored to.
 const PLACE_GAP = 8;
+// A chapter request that lost its connection is sent again this often. The Mac keeps
+// translating meanwhile, and a phone drops a long request when it is locked.
+const RECONNECT_MS = 2000;
+const RECONNECTS = 5;
 
 // Every screen is drawn after a request, so the browser cannot restore its scrolling.
 // Left on, it would scroll a chapter that is about to be replaced.
@@ -133,8 +148,10 @@ let observedHeading = null;
 let lastNovelHash = null;
 // Titles seen in the library, so the chapter list can show its work's title.
 const novelTitles = new Map();
-// The chapter on screen: `{ chapter }`. Null on every other screen and while a chapter
-// loads.
+// The chapter on screen: `{ chapter, shown, complete, resumeAt }`. `shown` counts the
+// body paragraphs drawn so far, and `complete` is false while the translation still
+// runs. `resumeAt` is the saved place while its paragraph is not drawn yet, else null.
+// Null on every other screen and while a chapter loads.
 let reading = null;
 let positionTimer = null;
 
@@ -169,6 +186,10 @@ const ja = (node) => {
   return node;
 };
 
+const sleep = (ms) => new Promise((resolve) => {
+  setTimeout(resolve, ms);
+});
+
 const novelKey = (site, novelId) => `${site}:${novelId}`;
 const novelHash = (site, novelId) => `#/novel/${encodeURIComponent(site)}/${encodeURIComponent(novelId)}`;
 const readHash = (url) => `#/read/${encodeURIComponent(url)}`;
@@ -190,7 +211,10 @@ const api = async (path, body) => {
   if (!response.ok) {
     // The server sends a code and fixed text only; it never sends internal error detail.
     const known = payload && Object.hasOwn(t.errors, payload.code) ? t.errors[payload.code] : null;
-    throw new Error(known || (payload && payload.error) || `HTTP ${response.status}`);
+    const error = new Error(known || (payload && payload.error) || `HTTP ${response.status}`);
+    // Only an answer of the server has a status. A lost connection has none.
+    error.status = response.status;
+    throw error;
   }
   return payload;
 };
@@ -311,10 +335,14 @@ document.addEventListener('click', (event) => {
   else setChromeHidden(!isChromeHidden());
 });
 
-// How far the reader is through the chapter, in percent.
+// How far the reader is through the chapter, in percent. While the translation runs,
+// the text on screen is only the translated part of the chapter.
 const readPercent = () => {
   const end = document.documentElement.scrollHeight - window.innerHeight;
-  return Math.round((end <= 0 ? 1 : Math.min(Math.max(window.scrollY / end, 0), 1)) * 100);
+  const scrolled = end <= 0 ? 1 : Math.min(Math.max(window.scrollY / end, 0), 1);
+  const total = reading.chapter.paragraphs.length;
+  const available = reading.complete || total === 0 ? 1 : reading.shown / total;
+  return Math.round(scrolled * available * 100);
 };
 
 const syncToolbar = () => {
@@ -325,6 +353,10 @@ const syncToolbar = () => {
 
 const savePosition = () => {
   if (reading === null) return;
+  // The saved place is further on than the text drawn so far, and the reader has not
+  // started to read from the top. It stays.
+  if (reading.resumeAt !== null && window.scrollY <= 0) return;
+  reading.resumeAt = null;
   const { chapter } = reading;
   const lastRead = storage.get('lastRead', {});
   lastRead[novelKey(chapter.site, chapter.novelId)] = {
@@ -586,15 +618,31 @@ const paragraphNodes = (paragraph, index) => {
     : [text];
 };
 
-const renderChapterBody = (chapter) => {
+const renderChapterBody = (chapter, shown) => {
   const body = el('div', 'chapter-body');
-  chapter.paragraphs.forEach((paragraph, index) => {
+  chapter.paragraphs.slice(0, shown).forEach((paragraph, index) => {
     body.append(...paragraphNodes(paragraph, index));
   });
   return body;
 };
 
-const renderChapter = (chapter) => {
+// What follows the text: the way to the neighbor chapters, or the translation progress
+// while the rest of the chapter is still to come.
+const chapterTail = (chapter, complete, percent) => {
+  if (!complete) {
+    const tail = el('div', 'chapter-tail chapter-progress');
+    tail.append(el('div', 'spinner'), el('p', 'chapter-progress-text', t.translating(percent)));
+    return tail;
+  }
+  const pager = el('nav', 'chapter-tail pager');
+  pager.append(
+    pagerLink('pager-prev', 'button-tinted', t.prev, chapter.prevUrl),
+    pagerLink('pager-next', 'button-filled', t.next, chapter.nextUrl),
+  );
+  return pager;
+};
+
+const renderChapter = (chapter, shown, complete, percent = 0) => {
   const key = novelKey(chapter.site, chapter.novelId);
   lastNovelHash = novelHash(chapter.site, chapter.novelId);
   setBar({ screen: 'reader', back: { href: lastNovelHash, label: t.chapters }, options: true });
@@ -604,7 +652,8 @@ const renderChapter = (chapter) => {
     storage.set('showOriginal', showOriginal);
     originalToggle.setAttribute('aria-checked', String(showOriginal));
     keepingPlace(() => {
-      view.querySelector('.chapter-body').replaceWith(renderChapterBody(chapter));
+      view.querySelector('.chapter-body')
+        .replaceWith(renderChapterBody(reading.chapter, reading.shown));
       const source = view.querySelector('.chapter-source');
       if (source) source.hidden = !showOriginal;
     });
@@ -631,24 +680,159 @@ const renderChapter = (chapter) => {
   const last = storage.get('lastRead', {})[key];
   const resumeAt = last && last.url === chapter.url ? last.paragraph || 0 : 0;
 
-  const pager = el('nav', 'pager');
-  pager.append(
-    pagerLink('pager-prev', 'button-tinted', t.prev, chapter.prevUrl),
-    pagerLink('pager-next', 'button-filled', t.next, chapter.nextUrl),
-  );
-
-  show(head, renderChapterBody(chapter), pager);
-  reading = { chapter };
+  show(head, renderChapterBody(chapter, shown), chapterTail(chapter, complete, percent));
+  reading = { chapter, shown, complete, resumeAt: !complete && resumeAt >= shown ? resumeAt : null };
   setToolbarLink(toolbarPrev, chapter.prevUrl);
   setToolbarLink(toolbarNext, chapter.nextUrl);
   toolbar.hidden = false;
-  scrollToParagraph(resumeAt);
+  scrollToParagraph(resumeAt < shown ? resumeAt : 0);
   syncToolbar();
   savePosition();
 };
 
+// Adds what was translated since the chapter was drawn, without moving the text.
+const extendChapter = (chapter, shown, complete, percent = 0) => {
+  const body = view.querySelector('.chapter-body');
+  for (let index = reading.shown; index < shown; index += 1) {
+    body.append(...paragraphNodes(chapter.paragraphs[index], index));
+  }
+  const { resumeAt } = reading;
+  reading = { chapter, shown: Math.max(shown, reading.shown), complete, resumeAt };
+  view.querySelector('.chapter-tail').replaceWith(chapterTail(chapter, complete, percent));
+  setToolbarLink(toolbarPrev, chapter.prevUrl);
+  setToolbarLink(toolbarNext, chapter.nextUrl);
+  // The saved place is drawn now. A reader who is still at the top is taken there.
+  if (resumeAt !== null && resumeAt < reading.shown && window.scrollY <= 0) {
+    reading.resumeAt = null;
+    scrollToParagraph(resumeAt);
+    savePosition();
+  }
+  // A whole chapter that does not reach the saved place is a changed chapter.
+  if (complete) reading.resumeAt = null;
+  syncToolbar();
+};
+
+const percentOf = (progress) =>
+  (progress.total > 0 ? Math.floor((progress.translated / progress.total) * 100) : 0);
+
+// The panel shown while a chapter is opened. Once the Mac reports that it translates the
+// chapter, the panel says so, shows how far the translation is, and offers to read the
+// translated part at once.
+const openingPanel = (onReadNow) => {
+  const box = notice(t.opening, t.openingDetail, true);
+  const title = box.querySelector('.notice-title');
+  const text = box.querySelector('.notice-text');
+  const percent = el('p', 'notice-percent');
+  percent.hidden = true;
+  const track = el('div', 'progress');
+  track.setAttribute('role', 'progressbar');
+  track.setAttribute('aria-valuemin', '0');
+  track.setAttribute('aria-valuemax', '100');
+  track.hidden = true;
+  const value = el('div', 'progress-value');
+  track.append(value);
+  const timer = el('p', 'notice-text notice-timer', t.elapsed(0));
+  timer.setAttribute('aria-hidden', 'true');
+  const readNow = el('button', 'button button-filled read-now', t.readNow);
+  readNow.type = 'button';
+  readNow.hidden = true;
+  readNow.setAttribute('aria-disabled', 'true');
+  readNow.addEventListener('click', () => {
+    if (readNow.getAttribute('aria-disabled') !== 'true') onReadNow();
+  });
+  box.append(percent, track, timer, readNow);
+  return {
+    box,
+    timer,
+    setProgress(progress) {
+      const done = percentOf(progress);
+      // Changed only when it differs, so a screen reader announces each state once.
+      if (title.textContent !== t.untranslated) title.textContent = t.untranslated;
+      if (text.textContent !== t.untranslatedDetail) text.textContent = t.untranslatedDetail;
+      percent.textContent = t.translatedPercent(done);
+      percent.hidden = false;
+      track.hidden = false;
+      track.setAttribute('aria-valuenow', String(done));
+      value.style.setProperty('--progress', String(done));
+      readNow.hidden = false;
+      readNow.setAttribute('aria-disabled', String(progress.translated === 0));
+    },
+  };
+};
+
+// Asks for a chapter until the Mac answers. The request is sent again after a lost
+// connection: the Mac goes on translating, and the request then waits for that work or
+// gets its result. An answer of the server is final.
+const requestChapter = async (url, isCurrent) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await api('/api/chapter', { url });
+    } catch (error) {
+      if (error.status !== undefined || attempt === RECONNECTS || !isCurrent()) throw error;
+      await sleep(RECONNECT_MS);
+    }
+  }
+};
+
+// Reports the translation progress of a chapter to `onProgress` until it is stopped or
+// the reader leaves. `have` gives the number of translated entries on screen, or null
+// when only the counts are wanted.
+const watchProgress = (url, isCurrent, have, onProgress) => {
+  let stopped = false;
+  const ask = async () => {
+    try {
+      const progress = await api('/api/chapter/progress', { url, have: have() });
+      if (!stopped && isCurrent() && progress.state === 'translating') onProgress(progress);
+    } catch {
+      // The next question may succeed, and the chapter request reports real failures.
+    }
+  };
+  (async () => {
+    while (!stopped && isCurrent()) {
+      await ask();
+      await sleep(PROGRESS_INTERVAL_MS);
+    }
+  })();
+  return {
+    ask,
+    stop() {
+      stopped = true;
+    },
+  };
+};
+
+// Draws the translated part of a chapter, or what was translated since it was drawn.
+// `shownEntries` counts the translated entries on screen, title and subtitle included;
+// the new count is returned.
+const drawLive = (progress, shownEntries) => {
+  const percent = percentOf(progress);
+  if (!progress.chapter || progress.translated <= shownEntries) {
+    const text = view.querySelector('.chapter-progress-text');
+    if (text) text.textContent = t.translating(percent);
+    return shownEntries;
+  }
+  const { chapter } = progress;
+  // The entries before the body are the title and, when there is one, the subtitle.
+  const shown = Math.max(0, progress.translated - (progress.total - chapter.paragraphs.length));
+  if (reading === null) renderChapter(chapter, shown, false, percent);
+  else extendChapter(chapter, shown, false, percent);
+  return progress.translated;
+};
+
+// The translation failed while its first part was being read. The text stays; only
+// the progress line turns into the error.
+const failLive = (error, retry) => {
+  const failed = el('div', 'chapter-tail chapter-progress');
+  const button = el('button', 'button button-tinted', t.retry);
+  button.type = 'button';
+  button.addEventListener('click', retry);
+  failed.append(el('p', 'notice-error', error.message || String(error)), button);
+  view.querySelector('.chapter-tail').replaceWith(failed);
+};
+
 const openChapter = async (url) => {
   const current = ++generation;
+  const isCurrent = () => current === generation;
   // Back leads to the chapter list the reader came from, when there is one.
   setBar({
     screen: 'reader',
@@ -656,26 +840,37 @@ const openChapter = async (url) => {
       ? { href: '#/', label: t.library }
       : { href: lastNovelHash, label: t.chapters },
   });
+  // Null until the reader chooses to read while the translation runs. From then on,
+  // the number of translated entries on screen.
+  let liveEntries = null;
+  const panel = openingPanel(() => {
+    liveEntries = 0;
+    watch.ask();
+  });
   const startedAt = Date.now();
-  const opening = notice(t.opening, t.openingDetail, true);
-  const elapsed = el('p', 'notice-text notice-timer', t.elapsed(0));
-  elapsed.setAttribute('aria-hidden', 'true');
-  opening.append(elapsed);
-  show(opening);
+  show(panel.box);
   openingTimer = setInterval(() => {
-    elapsed.textContent = t.elapsed(Math.round((Date.now() - startedAt) / 1000));
+    panel.timer.textContent = t.elapsed(Math.round((Date.now() - startedAt) / 1000));
   }, 1000);
+  const watch = watchProgress(url, isCurrent, () => liveEntries, (progress) => {
+    if (liveEntries === null) panel.setProgress(progress);
+    else liveEntries = drawLive(progress, liveEntries);
+  });
 
   let chapter;
   try {
-    chapter = await api('/api/chapter', { url });
+    chapter = await requestChapter(url, isCurrent);
   } catch (error) {
-    if (current === generation) showError(error, () => openChapter(url));
+    if (!isCurrent()) return;
+    if (reading === null) showError(error, () => openChapter(url));
+    else failLive(error, () => openChapter(url));
     return;
+  } finally {
+    watch.stop();
   }
-  if (current !== generation) return;
-
-  renderChapter(chapter);
+  if (!isCurrent()) return;
+  if (reading === null) renderChapter(chapter, chapter.paragraphs.length, true);
+  else extendChapter(chapter, chapter.paragraphs.length, true);
 
   if (chapter.nextUrl) {
     // The server ignores this unless next-chapter prefetch is turned on in the app.

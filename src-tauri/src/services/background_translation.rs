@@ -4,11 +4,11 @@
 //! same input the interactive flow sends, so the interactive flow later reads the result
 //! from the translation cache instead of calling the provider again.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -36,6 +36,10 @@ const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long background work waits for a chapter that an interactive translation holds.
 /// An interactive request has no timeout of its own, so this wait needs one.
 const CHAPTER_CLAIM_TIMEOUT: Duration = Duration::from_secs(600);
+/// Entries per provider request when a chapter is translated to be shown. Each finished
+/// part updates the published progress, and a failed part costs only that part: the
+/// parts before it stay in the cache.
+const PART_SIZE: usize = 20;
 /// Background jobs that fetch or translate at the same time.
 const MAX_RUNNING_JOBS: usize = 2;
 /// Background jobs that run or wait. A request beyond this is refused, so a device on the
@@ -157,18 +161,36 @@ impl Drop for PendingJob<'_> {
     }
 }
 
-type InFlightRegistry = Mutex<HashSet<String>>;
+/// What the registry keeps for a claimed key.
+#[derive(Default)]
+struct InFlightState {
+    /// The chapter as far as it is translated, once the holder has published it.
+    progress: Mutex<Option<Arc<ChapterProgress>>>,
+}
+
+type InFlightRegistry = Mutex<HashMap<String, Arc<InFlightState>>>;
 
 /// Keys of the chapters being translated right now, interactively or in the background.
 static IN_FLIGHT: OnceLock<InFlightRegistry> = OnceLock::new();
 
 fn in_flight() -> &'static InFlightRegistry {
-    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 struct InFlightClaim<'a> {
     registry: &'a InFlightRegistry,
     key: String,
+    state: Arc<InFlightState>,
+}
+
+impl InFlightClaim<'_> {
+    fn publish(&self, progress: ChapterProgress) {
+        *self
+            .state
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(progress));
+    }
 }
 
 impl Drop for InFlightClaim<'_> {
@@ -182,9 +204,15 @@ impl Drop for InFlightClaim<'_> {
 
 fn try_claim<'a>(registry: &'a InFlightRegistry, key: &str) -> Option<InFlightClaim<'a>> {
     let mut held = registry.lock().unwrap_or_else(PoisonError::into_inner);
-    held.insert(key.to_string()).then(|| InFlightClaim {
+    if held.contains_key(key) {
+        return None;
+    }
+    let state = Arc::new(InFlightState::default());
+    held.insert(key.to_string(), Arc::clone(&state));
+    Some(InFlightClaim {
         registry,
         key: key.to_string(),
+        state,
     })
 }
 
@@ -192,7 +220,7 @@ fn is_claimed(registry: &InFlightRegistry, key: &str) -> bool {
     registry
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .contains(key)
+        .contains_key(key)
 }
 
 /// Waits until no other task holds `key`, then holds it until the claim is dropped.
@@ -281,6 +309,46 @@ pub async fn wait_until_chapter_url_is_idle(url: &str) {
     }
 }
 
+/// A chapter while its background translation runs. `chapter` holds an empty
+/// translation for every entry that is not translated yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterProgress {
+    pub translated: usize,
+    pub total: usize,
+    pub chapter: BackgroundChapter,
+}
+
+/// Where the background translation of a chapter URL stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundProgress {
+    /// No background translation of the URL runs or waits.
+    Idle,
+    /// One runs or waits and has published no progress: it has not started to
+    /// translate, or it translates without parts.
+    Preparing,
+    Translating(Arc<ChapterProgress>),
+}
+
+pub fn chapter_url_progress(url: &str) -> BackgroundProgress {
+    let state = in_flight()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&url_key(url.trim()))
+        .cloned();
+    let Some(state) = state else {
+        return BackgroundProgress::Idle;
+    };
+    let progress = state
+        .progress
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    progress.map_or(
+        BackgroundProgress::Preparing,
+        BackgroundProgress::Translating,
+    )
+}
+
 /// Held by whichever task is translating a chapter. Dropping it lets the next one start.
 pub struct ChapterClaim(#[allow(dead_code)] InFlightClaim<'static>);
 
@@ -352,42 +420,43 @@ fn ensure_complete_translation(translatable: &[bool], translated: &[String]) -> 
     Ok(())
 }
 
+/// `translated` follows the translation input: title, the subtitle when `has_subtitle`,
+/// then the body. It may be shorter than the input while a translation runs; the
+/// entries it does not reach get an empty translation.
 fn assemble_chapter(
-    fetched: PersistedParsedChapter,
+    fetched: &PersistedParsedChapter,
     url: &str,
-    body: Vec<String>,
+    body: &[String],
     has_subtitle: bool,
-    translated: Vec<String>,
+    translated: &[String],
 ) -> BackgroundChapter {
-    let mut translated = translated.into_iter();
+    let mut translated = translated.iter().cloned();
     let translated_title = translated.next().unwrap_or_default();
     let translated_subtitle = if has_subtitle {
         translated.next().unwrap_or_default()
     } else {
         String::new()
     };
-    debug_assert_eq!(translated.len(), body.len());
     let paragraphs = body
-        .into_iter()
-        .zip(translated)
-        .map(|(original, translated)| BackgroundParagraph {
-            original,
-            translated,
+        .iter()
+        .map(|original| BackgroundParagraph {
+            original: original.clone(),
+            translated: translated.next().unwrap_or_default(),
         })
         .collect();
     BackgroundChapter {
-        site: fetched.parsed.site,
-        novel_id: fetched.parsed.novel_id,
-        novel_title: fetched.content.novel_title,
+        site: fetched.parsed.site.clone(),
+        novel_id: fetched.parsed.novel_id.clone(),
+        novel_title: fetched.content.novel_title.clone(),
         chapter_number: fetched.chapter_number,
         url: url.to_string(),
-        title: fetched.content.title.unwrap_or_default(),
-        subtitle: fetched.content.subtitle.unwrap_or_default(),
+        title: fetched.content.title.clone().unwrap_or_default(),
+        subtitle: fetched.content.subtitle.clone().unwrap_or_default(),
         translated_title,
         translated_subtitle,
         paragraphs,
-        prev_url: fetched.content.prev_url,
-        next_url: fetched.content.next_url,
+        prev_url: fetched.content.prev_url.clone(),
+        next_url: fetched.content.next_url.clone(),
     }
 }
 
@@ -395,10 +464,12 @@ fn assemble_chapter(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChapterUse {
     /// The caller shows the returned chapter itself, as the remote reader does. A body
-    /// that is already stored is served as it is.
+    /// that is already stored is served as it is. The rest is translated in parts, and
+    /// every finished part is published through `chapter_url_progress`.
     Show,
     /// The interactive flow opens the chapter later. That flow reads only the cache, so
-    /// stored translations are not enough.
+    /// stored translations are not enough. The chapter goes to the provider in one
+    /// request.
     FillCache,
 }
 
@@ -434,14 +505,25 @@ struct TranslatedTexts {
     model_used: String,
 }
 
-/// Translates `texts` within the background limits. Returns `Cancelled` when `stopped`
-/// turns true: the wait for a free slot ends, and a running provider request is dropped.
+/// Sends a chapter to the provider in parts and reports after each one.
+struct Parts<'a> {
+    /// Entries per provider request.
+    size: usize,
+    /// Gets every translation so far, in input order.
+    on_part: &'a (dyn Fn(&[String]) + Sync),
+}
+
+/// Translates `texts` within the background limits. Without `parts` the provider gets
+/// one request. Each provider request has the time limit. Returns `Cancelled` when
+/// `stopped` turns true: the wait for a free slot ends, and a running provider request
+/// is dropped.
 async fn translate_unless_stopped(
     stopped: impl Fn() -> bool,
     site: &str,
     novel_id: &str,
     texts: &[String],
     has_subtitle: bool,
+    parts: Option<Parts<'_>>,
 ) -> Result<TranslatedTexts, BackgroundTranslationError> {
     use BackgroundTranslationError as Error;
 
@@ -453,26 +535,101 @@ async fn translate_unless_stopped(
         .await
         .ok_or(Error::Cancelled)?
         .map_err(|_| Error::Cancelled)?;
-    let translated = run_unless_stopped(
-        &stopped,
-        tokio::time::timeout(
-            TRANSLATION_TIMEOUT,
-            translator.translate_paragraphs(site, novel_id, texts, has_subtitle, None),
-        ),
-    )
-    .await
-    .ok_or(Error::Cancelled)?
-    .map_err(|_| Error::TimedOut)?
-    .map_err(Error::Translation)?;
-    let translatable: Vec<bool> = texts
-        .iter()
-        .map(|text| translator.has_translatable_text(text))
-        .collect();
-    ensure_complete_translation(&translatable, &translated).map_err(Error::Translation)?;
+    let mut translated: Vec<String> = Vec::with_capacity(texts.len());
+    let part_size = parts.as_ref().map_or(texts.len(), |parts| parts.size);
+    let in_parts = async {
+        for part in texts.chunks(part_size.max(1)) {
+            // The poll of `run_unless_stopped` could miss a Stop that arrives just before
+            // a part returns, and the next part would then be sent.
+            if stopped() {
+                return Err(Error::Cancelled);
+            }
+            let part_translated = tokio::time::timeout(
+                TRANSLATION_TIMEOUT,
+                translator.translate_paragraphs_from(
+                    site,
+                    novel_id,
+                    part,
+                    translated.len(),
+                    has_subtitle,
+                    None,
+                ),
+            )
+            .await
+            .map_err(|_| Error::TimedOut)?
+            .map_err(Error::Translation)?;
+            // Checked per part, so an incomplete answer does not pay for later parts.
+            let translatable: Vec<bool> = part
+                .iter()
+                .map(|text| translator.has_translatable_text(text))
+                .collect();
+            ensure_complete_translation(&translatable, &part_translated)
+                .map_err(Error::Translation)?;
+            translated.extend(part_translated);
+            if let Some(parts) = &parts {
+                (parts.on_part)(&translated);
+            }
+        }
+        Ok::<(), Error>(())
+    };
+    run_unless_stopped(&stopped, in_parts)
+        .await
+        .ok_or(Error::Cancelled)??;
     Ok(TranslatedTexts {
         translated,
         model_used: translator.model_name().to_string(),
     })
+}
+
+/// The chapter with its stored body translations, when those are complete. Only the
+/// title and subtitle (`heading`) are not stored with the chapter. They come from the
+/// cache, or from one small provider request. The body is complete without them, so
+/// the chapter is still served when that request fails.
+async fn stored_chapter(
+    stopped: impl Fn() -> bool,
+    fetched: &PersistedParsedChapter,
+    url: &str,
+    heading: &[String],
+    body: &[String],
+) -> Result<Option<BackgroundChapter>, BackgroundTranslationError> {
+    use BackgroundTranslationError as Error;
+
+    let (site, novel_id) = (&fetched.parsed.site, &fetched.parsed.novel_id);
+    // Read after the claim: the translation this job waited for may have completed the
+    // chapter in the meantime.
+    let stored = get_persisted_chapter(site, novel_id, fetched.chapter_number)
+        .await
+        .map_err(Error::Storage)?;
+    let Some(stored_body) = stored_body_translations(stored.as_ref(), &fetched.content_hash, body)
+    else {
+        return Ok(None);
+    };
+    let has_subtitle = heading.len() > 1;
+    let translated_heading = match translate_unless_stopped(
+        stopped,
+        site,
+        novel_id,
+        heading,
+        has_subtitle,
+        None,
+    )
+    .await
+    {
+        Ok(texts) => texts.translated,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(error) => {
+            log::warn!("Chapter heading was not translated: {error}");
+            vec![String::new(); heading.len()]
+        }
+    };
+    let translated: Vec<String> = translated_heading.into_iter().chain(stored_body).collect();
+    Ok(Some(assemble_chapter(
+        fetched,
+        url,
+        body,
+        has_subtitle,
+        &translated,
+    )))
 }
 
 /// Fetches the chapter at `url`, translates what is not translated yet, and stores the
@@ -501,7 +658,7 @@ pub async fn translate_chapter_in_background(
     let _pending = PendingJob::enter(&PENDING_JOBS, MAX_PENDING_JOBS).ok_or(Error::Busy)?;
 
     let registry = in_flight();
-    let _url_claim = claim_unless_stopped(registry, &url_key(url), stopped)
+    let url_claim = claim_unless_stopped(registry, &url_key(url), stopped)
         .await
         .ok_or(Error::Cancelled)?;
     let fetched = {
@@ -535,48 +692,37 @@ pub async fn translate_chapter_in_background(
     let body = extract_chapter_paragraphs(&fetched.content.content);
     // The interactive flow sends a subtitle entry only when the chapter has one.
     let has_subtitle = !subtitle.is_empty();
+    let heading = chapter_translation_texts(&title, &subtitle, has_subtitle, Vec::new());
 
-    let stored_body = match chapter_use {
-        ChapterUse::Show => {
-            // Read after the claim: the translation this job waited for may have
-            // completed the chapter in the meantime.
-            let stored = get_persisted_chapter(&site, &novel_id, fetched.chapter_number)
-                .await
-                .map_err(Error::Storage)?;
-            stored_body_translations(stored.as_ref(), &fetched.content_hash, &body)
+    if chapter_use == ChapterUse::Show {
+        let stored = stored_chapter(stopped, &fetched, url, &heading, &body).await?;
+        if let Some(chapter) = stored {
+            return Ok(chapter);
         }
-        ChapterUse::FillCache => None,
-    };
-    if let Some(stored_body) = stored_body {
-        // Only the title and subtitle are not stored with the chapter. They come from
-        // the cache, or from one small provider request. The body is complete without
-        // them, so the chapter is still served when that request fails.
-        let heading = chapter_translation_texts(&title, &subtitle, has_subtitle, Vec::new());
-        let mut translated =
-            match translate_unless_stopped(stopped, &site, &novel_id, &heading, has_subtitle).await
-            {
-                Ok(texts) => texts.translated,
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(error) => {
-                    log::warn!("Chapter heading was not translated: {error}");
-                    vec![String::new(); heading.len()]
-                }
-            };
-        translated.extend(stored_body);
-        return Ok(assemble_chapter(
-            fetched,
-            url,
-            body,
-            has_subtitle,
-            translated,
-        ));
     }
 
     let texts = chapter_translation_texts(&title, &subtitle, has_subtitle, body.clone());
+    let publish = |translated: &[String]| {
+        url_claim.publish(ChapterProgress {
+            translated: translated.len(),
+            total: texts.len(),
+            chapter: assemble_chapter(&fetched, url, &body, has_subtitle, translated),
+        });
+    };
+    let parts = match chapter_use {
+        ChapterUse::Show => {
+            publish(&[]);
+            Some(Parts {
+                size: PART_SIZE,
+                on_part: &publish,
+            })
+        }
+        ChapterUse::FillCache => None,
+    };
     let TranslatedTexts {
         translated,
         model_used,
-    } = translate_unless_stopped(stopped, &site, &novel_id, &texts, has_subtitle).await?;
+    } = translate_unless_stopped(stopped, &site, &novel_id, &texts, has_subtitle, parts).await?;
 
     let (mode, writes) = build_translation_writes(&texts, &translated, has_subtitle, None);
     persist_translations(
@@ -595,11 +741,11 @@ pub async fn translate_chapter_in_background(
     .map_err(Error::Storage)?;
 
     Ok(assemble_chapter(
-        fetched,
+        &fetched,
         url,
-        body,
+        &body,
         has_subtitle,
-        translated,
+        &translated,
     ))
 }
 
@@ -816,11 +962,11 @@ mod tests {
     #[test]
     fn assembled_chapter_keeps_title_subtitle_and_body_translations_apart() {
         let with_subtitle = assemble_chapter(
-            fetched_chapter(Some("副題")),
+            &fetched_chapter(Some("副題")),
             "https://ncode.syosetu.com/n1234ab/3/",
-            texts(&["一", "二"]),
+            &texts(&["一", "二"]),
             true,
-            texts(&["제목", "부제", "하나", "둘"]),
+            &texts(&["제목", "부제", "하나", "둘"]),
         );
         assert_eq!(with_subtitle.translated_title, "제목");
         assert_eq!(with_subtitle.translated_subtitle, "부제");
@@ -840,11 +986,11 @@ mod tests {
 
         // Without a subtitle the second translation is the first body paragraph.
         let without_subtitle = assemble_chapter(
-            fetched_chapter(None),
+            &fetched_chapter(None),
             "https://ncode.syosetu.com/n1234ab/3/",
-            texts(&["一"]),
+            &texts(&["一"]),
             false,
-            texts(&["제목", "하나"]),
+            &texts(&["제목", "하나"]),
         );
         assert_eq!(without_subtitle.translated_subtitle, "");
         assert_eq!(without_subtitle.paragraphs[0].translated, "하나");

@@ -14,8 +14,9 @@
 // When Google Chrome is installed, the reader page is also driven in headless Chrome at a
 // phone-sized viewport, and screenshots are saved next to the report.
 //
-// Limits: taps are sent as mouse events, so the delivery of touch taps in Safari on iOS
-// is not covered.
+// Limits: the chapters of the work must have more than 20 paragraphs, because the checks
+// on parts and on reading during a translation need a second part. Taps are sent as
+// mouse events, so the delivery of touch taps in Safari on iOS is not covered.
 
 import { execFile, spawn } from 'node:child_process';
 import dgram from 'node:dgram';
@@ -83,17 +84,20 @@ const findFreePort = (host) =>
 
 // Stand-in for an OpenAI-compatible provider. It answers every paragraph of the request
 // with the marked original, after a delay long enough for requests to overlap. While
-// `state.failing` is set it answers with an error that carries a credential-like value.
+// `state.failing` is set it answers with an error that carries a credential-like value,
+// once it has answered `state.answersBeforeFailing` more requests.
 const startProvider = async () => {
   const calls = [];
-  const state = { failing: false, failures: 0 };
+  const state = { failing: false, failures: 0, answersBeforeFailing: 0, delayMs: PROVIDER_DELAY_MS };
   const server = http.createServer((request, response) => {
     let body = '';
     request.on('data', (chunk) => {
       body += chunk;
     });
     request.on('end', async () => {
-      if (state.failing) {
+      if (state.failing && state.answersBeforeFailing > 0) {
+        state.answersBeforeFailing -= 1;
+      } else if (state.failing) {
         state.failures += 1;
         response.writeHead(500, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify({
@@ -107,7 +111,7 @@ const startProvider = async () => {
         paragraphs.set(match[1], match[2]);
       }
       calls.push({ at: Date.now(), ids: [...paragraphs.keys()] });
-      await sleep(PROVIDER_DELAY_MS);
+      await sleep(state.delayMs);
       const content = [...paragraphs]
         .map(([id, text]) => `<p id="${id}">${TRANSLATION_MARK}${text}</p>`)
         .join('\n');
@@ -381,7 +385,21 @@ const main = async () => {
       title: first.json?.translatedTitle,
     });
     if (first.status !== 200) throw new Error(`Cannot continue: ${first.text}`);
-    check('one provider request per chapter', provider.calls.length === 1, provider.calls.length);
+    // A chapter that is shown goes to the provider in parts, so that progress can be
+    // reported. A part must carry the IDs it would have in one whole-chapter request:
+    // a part that started again at `title` would be translated as a new chapter.
+    const firstParts = provider.calls.map((call) => call.ids);
+    const firstIds = firstParts.flat();
+    const bodyNumbers = firstIds.filter((id) => id.startsWith('p-')).map((id) => Number(id.slice(2)));
+    check(
+      'a shown chapter goes to the provider in parts whose paragraph IDs continue',
+      firstParts.length >= 2 &&
+        firstParts.every((ids) => ids.length <= 20) &&
+        firstIds[0] === 'title' &&
+        new Set(firstIds).size === firstIds.length &&
+        bodyNumbers.every((number, index) => index === 0 || number > bodyNumbers[index - 1]),
+      { parts: firstParts.map((ids) => `${ids[0]}..${ids.at(-1)} (${ids.length})`) },
+    );
     // A path that names one work and resolves to another must be stored under the work
     // that is fetched. This chapter is already translated, so the request costs nothing.
     const [, workId] = new URL(firstChapterUrl).pathname.split('/');
@@ -410,10 +428,11 @@ const main = async () => {
       repeatedPrefetch.json,
     );
     const second = await reader({ method: 'POST', pathname: '/api/chapter', body: { url: secondUrl } });
+    const secondIds = provider.calls.slice(callsBeforeSecond).flatMap((call) => call.ids);
     check(
       'opening a chapter during its prefetch waits for it instead of translating twice',
-      second.status === 200 && chapterIsTranslated(second.json) && provider.calls.length === callsBeforeSecond + 1,
-      { providerCalls: provider.calls.length - callsBeforeSecond },
+      second.status === 200 && chapterIsTranslated(second.json) && new Set(secondIds).size === secondIds.length,
+      { providerCalls: provider.calls.length - callsBeforeSecond, requestedIds: secondIds.length },
     );
 
     // A finished prefetch makes the next chapter open from the cache.
@@ -446,25 +465,69 @@ const main = async () => {
 
     // A provider failure must reach the other device as fixed text only, and must not
     // leave the chapter claimed.
+    // The provider answers the first part of the chapter and fails at the second.
     const fourthUrl = third.json.nextUrl;
+    const failuresBeforeFourth = provider.state.failures;
+    const callsBeforeFourth = provider.calls.length;
+    provider.state.answersBeforeFailing = 1;
     provider.state.failing = true;
     const providerFailure = await reader({ method: 'POST', pathname: '/api/chapter', body: { url: fourthUrl } });
     provider.state.failing = false;
+    const answeredPart = provider.calls.slice(callsBeforeFourth).flatMap((call) => call.ids);
     check(
       'a provider failure is answered with a code and no internal detail',
       providerFailure.status === 502 &&
         providerFailure.json?.code === 'translation_failed' &&
-        provider.state.failures > 0 &&
+        provider.state.failures > failuresBeforeFourth &&
         !providerFailure.text.includes(PROVIDER_ERROR_SECRET) &&
         !providerFailure.text.includes('provider.internal') &&
         !providerFailure.text.includes('127.0.0.1'),
-      { status: providerFailure.status, body: providerFailure.json, providerFailures: provider.state.failures },
+      { status: providerFailure.status, body: providerFailure.json, providerFailures: provider.state.failures - failuresBeforeFourth },
     );
-    const retried = await reader({ method: 'POST', pathname: '/api/chapter', body: { url: fourthUrl } });
+    // While the retry runs, the progress route must report the part that is translated,
+    // and nothing after it: a page that reads along must never show a paragraph twice
+    // or out of place.
+    const askProgress = (body) => reader({ method: 'POST', pathname: '/api/chapter/progress', body });
+    const callsBeforeRetry = provider.calls.length;
+    const retrying = reader({ method: 'POST', pathname: '/api/chapter', body: { url: fourthUrl } });
+    const partial = await waitFor('a partly translated chapter', async () => {
+      const { json } = await askProgress({ url: fourthUrl, have: 0 });
+      return json?.state === 'translating' && json.translated > 0 && json.translated < json.total ? json : null;
+    }, 30_000, 100).catch(() => null);
+    const countsOnly = await askProgress({ url: fourthUrl });
+    const partialBody = partial ? partial.translated - (partial.total - partial.chapter.paragraphs.length) : 0;
+    check(
+      'progress reports the translated part of a chapter while the rest is translated',
+      partial !== null &&
+        partialBody > 0 &&
+        partial.chapter.translatedTitle === `${TRANSLATION_MARK}${partial.chapter.title}` &&
+        partial.chapter.paragraphs.every((paragraph, index) =>
+          paragraph.translated === (index < partialBody ? `${TRANSLATION_MARK}${paragraph.original}` : '')),
+      { translated: partial?.translated, total: partial?.total, bodyParagraphsShown: partialBody },
+    );
+    check(
+      'progress carries the chapter text only for a page that asks for it',
+      countsOnly.status === 200 && countsOnly.json.state === 'translating' && !('chapter' in countsOnly.json),
+      { state: countsOnly.json?.state, keys: Object.keys(countsOnly.json ?? {}) },
+    );
+    const retried = await retrying;
     check(
       'the same chapter translates on the next attempt after a failure',
       retried.status === 200 && chapterIsTranslated(retried.json),
       { status: retried.status, error: retried.json?.error },
+    );
+    const retriedIds = provider.calls.slice(callsBeforeRetry).flatMap((call) => call.ids);
+    check(
+      'a retry does not ask the provider again for the part that was answered before the failure',
+      answeredPart.length > 0 && retriedIds.length > 0 && retriedIds.every((id) => !answeredPart.includes(id)),
+      { answeredBeforeFailure: answeredPart.length, askedOnRetry: retriedIds.length },
+    );
+    const idle = await askProgress({ url: fourthUrl, have: 0 });
+    const foreignProgress = await askProgress({ url: `http://127.0.0.1:${provider.port}/?next=${fourthUrl}` });
+    check(
+      'progress is idle for a finished chapter and refuses a URL outside the supported sites',
+      idle.json?.state === 'idle' && !('chapter' in idle.json) && foreignProgress.status === 400,
+      { finished: idle.json, foreign: foreignProgress.status },
     );
     await stopApp();
 
@@ -481,7 +544,8 @@ const main = async () => {
       { response: disabled.json, providerCalls: provider.calls.length - callsBeforeDisabled },
     );
 
-    // The page itself, in a real browser. Prefetch is off here, so reading spends nothing.
+    // The page itself, in a real browser. Prefetch is off here, so reading a translated
+    // chapter spends nothing.
     if (fs.existsSync(CHROME)) {
       const browser = await openPhoneBrowser();
       try {
@@ -618,6 +682,51 @@ const main = async () => {
           'browser: the chapter links at the end of the text and in the toolbar open chapters from the cache',
           toolbarLeads && provider.calls.length === callsBeforeDisabled,
           { providerCalls: provider.calls.length - callsBeforeDisabled },
+        );
+
+        // An untranslated chapter. The provider is slowed down so that every state of
+        // the page lasts long enough to be seen.
+        provider.state.delayMs = 2500;
+        await browser.open(`#/read/${encodeURIComponent(retried.json.nextUrl)}`);
+        const announced = await browser.until(
+          'the page to say that the chapter is not translated',
+          "document.querySelector('.notice-title')?.textContent === '미번역' && document.querySelector('.notice-percent').textContent",
+        ).catch(() => null);
+        check(
+          'browser: an untranslated chapter is announced with the translated percentage',
+          /^번역 \d+%$/.test(announced ?? '') &&
+            (await browser.evaluate("document.querySelector('.progress')?.getAttribute('role') === 'progressbar'")),
+          { percent: announced, screenshot: await browser.screenshot('untranslated') },
+        );
+        await browser.until(
+          'Read Now to be offered',
+          "document.querySelector('.read-now')?.getAttribute('aria-disabled') === 'false'",
+        );
+        await browser.evaluate("document.querySelector('.read-now').click()");
+        await browser.until('the translated part to render', "document.querySelectorAll('.paragraph').length > 0");
+        const early = await browser.evaluate(
+          "({ paragraphs: document.querySelectorAll('.paragraph').length, running: document.querySelector('.chapter-progress-text')?.textContent, untranslated: [...document.querySelectorAll('.paragraph')].filter((node) => node.lang === 'ja' && node.textContent.trim()).length, toolbar: !document.getElementById('toolbar').hidden })",
+        );
+        const liveShot = await browser.screenshot('reading-while-translating');
+        await browser.evaluate('window.scrollTo(0, 240)');
+        await browser.until('the whole chapter to arrive', "document.querySelector('.pager') !== null");
+        const late = await browser.evaluate(
+          "({ paragraphs: document.querySelectorAll('.paragraph').length, running: document.querySelector('.chapter-progress') !== null, ordered: [...document.querySelectorAll('.paragraph')].every((node, index) => Number(node.dataset.index) === index), scrollY: window.scrollY })",
+        );
+        const fifth = await reader({ method: 'POST', pathname: '/api/chapter', body: { url: retried.json.nextUrl } });
+        provider.state.delayMs = PROVIDER_DELAY_MS;
+        check(
+          'browser: Read Now shows the translated part, and the rest is added below without moving the text',
+          early.paragraphs > 0 &&
+            early.paragraphs < late.paragraphs &&
+            /^번역 중 · \d+%$/.test(early.running ?? '') &&
+            early.untranslated === 0 &&
+            early.toolbar &&
+            late.paragraphs === fifth.json.paragraphs.length &&
+            late.ordered &&
+            !late.running &&
+            late.scrollY === 240,
+          { early, late, expected: fifth.json.paragraphs.length, screenshot: liveShot },
         );
       } finally {
         await browser.close();
