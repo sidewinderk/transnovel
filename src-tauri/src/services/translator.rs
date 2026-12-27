@@ -624,6 +624,22 @@ impl TranslatorService {
         has_subtitle: bool,
         note: Option<&str>,
     ) -> Result<Vec<String>, String> {
+        self.translate_paragraphs_from(site, novel_id, paragraphs, 0, has_subtitle, note)
+            .await
+    }
+
+    /// Like `translate_paragraphs`, for a part of a chapter. `first_index` is the position
+    /// of `paragraphs[0]` in the whole-chapter input, so the provider sees the same
+    /// paragraph IDs as in a whole-chapter request.
+    pub(crate) async fn translate_paragraphs_from(
+        &mut self,
+        site: &str,
+        novel_id: &str,
+        paragraphs: &[String],
+        first_index: usize,
+        has_subtitle: bool,
+        note: Option<&str>,
+    ) -> Result<Vec<String>, String> {
         if paragraphs.is_empty() {
             return Ok(vec![]);
         }
@@ -650,12 +666,16 @@ impl TranslatorService {
         let mut results: Vec<String> = cached.into_iter().map(|c| c.unwrap_or_default()).collect();
 
         if !uncached_paragraphs.is_empty() {
+            let provider_indices: Vec<usize> = uncached_indices
+                .iter()
+                .map(|index| first_index + index)
+                .collect();
             let translated = match &mut self.client {
                 ApiClient::Gemini(client) => {
                     client
                         .translate(
                             &uncached_paragraphs,
-                            &uncached_indices,
+                            &provider_indices,
                             has_subtitle,
                             &prompt,
                             self.unterminated,
@@ -666,7 +686,7 @@ impl TranslatorService {
                     client
                         .translate(
                             &uncached_paragraphs,
-                            &uncached_indices,
+                            &provider_indices,
                             has_subtitle,
                             &prompt,
                             self.unterminated,
@@ -677,7 +697,7 @@ impl TranslatorService {
                     client
                         .translate(
                             &uncached_paragraphs,
-                            &uncached_indices,
+                            &provider_indices,
                             has_subtitle,
                             &prompt,
                             self.unterminated,
